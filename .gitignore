@@ -1,0 +1,15 @@
+# Build outputs & machine-local files
+dist/
+*.exe
+*.lnk
+*.pid
+*.log
+settings.ini
+.vs/
+bin/
+obj/
+
+# OS / editor clutter
+Thumbs.db
+desktop.ini
+.vscode/
