@@ -57,6 +57,7 @@ namespace SysPulse
         public bool ShowGpuUsage = true;
         public bool ShowGpuTemp = false;
         public bool ShowRamUsage = true;
+        public bool ShowFps = false;
         public bool ShowNetDown = true;
         public bool ShowNetUp = true;
         public int RefreshMs = 1000;
@@ -78,6 +79,7 @@ namespace SysPulse
                 if (ShowGpuUsage) n++;
                 if (ShowGpuTemp) n++;
                 if (ShowRamUsage) n++;
+                if (ShowFps) n++;
                 if (ShowNetDown) n++;
                 if (ShowNetUp) n++;
                 return n;
@@ -153,6 +155,10 @@ namespace SysPulse
                         case "ShowRamUsage":
                             bool sru;
                             if (bool.TryParse(val, out sru)) s.ShowRamUsage = sru;
+                            break;
+                        case "ShowFps":
+                            bool sfp;
+                            if (bool.TryParse(val, out sfp)) s.ShowFps = sfp;
                             break;
                         case "ShowNetDown":
                             bool snd;
@@ -231,6 +237,7 @@ namespace SysPulse
                 sb.AppendLine("ShowGpuUsage=" + ShowGpuUsage);
                 sb.AppendLine("ShowGpuTemp=" + ShowGpuTemp);
                 sb.AppendLine("ShowRamUsage=" + ShowRamUsage);
+                sb.AppendLine("ShowFps=" + ShowFps);
                 sb.AppendLine("ShowNetDown=" + ShowNetDown);
                 sb.AppendLine("ShowNetUp=" + ShowNetUp);
                 sb.AppendLine("RefreshMs=" + RefreshMs);
@@ -264,6 +271,9 @@ namespace SysPulse
         public double GpuVramUsedGb;
         public double GpuVramTotalGb;
         public double GpuTempC = double.NaN;
+        public double Fps = double.NaN;
+        public string FpsSource = "";
+        public string FpsStatus = "";
         public double NetUpBytesPerSec;
         public double NetDownBytesPerSec;
         public string ActiveNicName = "";
@@ -350,6 +360,8 @@ namespace SysPulse
         private readonly object _cpuTempLock = new object();
         private volatile bool _disposed;
 
+        private readonly FpsMonitor _fpsMonitor = new FpsMonitor();
+
         private bool _hasPrevNet;
         private long _prevRx;
         private long _prevTx;
@@ -396,6 +408,11 @@ namespace SysPulse
             }
         }
 
+        public void SetFpsEnabled(bool enabled)
+        {
+            _fpsMonitor.SetEnabled(enabled);
+        }
+
         public MetricsSnapshot Sample()
         {
             var snap = new MetricsSnapshot();
@@ -403,6 +420,7 @@ namespace SysPulse
             ReadCpuTemp(snap);
             ReadMemory(snap);
             ReadGpu(snap);
+            _fpsMonitor.Populate(snap);
             ReadNetwork(snap);
             return snap;
         }
@@ -862,10 +880,651 @@ namespace SysPulse
         public void Dispose()
         {
             _disposed = true;
+            _fpsMonitor.Dispose();
             if (_nvmlReady)
             {
                 _nvmlReady = false;
                 try { nvmlShutdown(); } catch { }
+            }
+        }
+    }
+
+    // Zero-injection game FPS reader:
+    //  1. RTSS Shared Memory (RTSSSharedMemoryV2) — works non-elevated when MSI Afterburner/RTSS is running.
+    //  2. Native DXGI / D3D9 ETW Present_Start events — works with zero third-party tools when elevated
+    //     or when the user is a member of "Performance Log Users".
+    internal sealed class FpsMonitor : IDisposable
+    {
+        private const string EtwSessionName = "SysPulse_FPS_ETW";
+        private static readonly Guid DxgiProviderGuid = new Guid("ca11c036-0102-4a2d-a6ad-f03cfed5d3c9");
+        private static readonly Guid D3d9ProviderGuid = new Guid("783aca0a-790e-4d7f-8451-aa850511c6b9");
+
+        private const uint FILE_MAP_READ = 0x0004;
+        private const uint RTSS_SIGNATURE = 0x52545353; // 'RTSS'
+        private const uint WNODE_FLAG_TRACED_GUID = 0x00020000;
+        private const uint EVENT_TRACE_REAL_TIME_MODE = 0x00000100;
+        private const uint EVENT_TRACE_CONTROL_STOP = 1;
+        private const uint EVENT_CONTROL_CODE_ENABLE_PROVIDER = 1;
+        private const uint PROCESS_TRACE_MODE_REAL_TIME = 0x00000100;
+        private const uint PROCESS_TRACE_MODE_EVENT_RECORD = 0x10000000;
+        private const ulong INVALID_TRACEHANDLE = ulong.MaxValue;
+        private const int ERROR_SUCCESS = 0;
+        private const int ERROR_ACCESS_DENIED = 5;
+        private const int ERROR_ALREADY_EXISTS = 183;
+        private const int EVENT_ID_DXGI_PRESENT_START = 42;
+        private const int EVENT_ID_D3D9_PRESENT_START = 1;
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+        private delegate void EventRecordCallback(IntPtr eventRecord);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WNODE_HEADER
+        {
+            public uint BufferSize;
+            public uint ProviderId;
+            public ulong HistoricalContext;
+            public long TimeStamp;
+            public Guid Guid;
+            public uint ClientContext;
+            public uint Flags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct EVENT_TRACE_PROPERTIES
+        {
+            public WNODE_HEADER Wnode;
+            public uint BufferSize;
+            public uint MinimumBuffers;
+            public uint MaximumBuffers;
+            public uint MaximumFileSize;
+            public uint LogFileMode;
+            public uint FlushTimer;
+            public uint EnableFlags;
+            public int AgeLimit;
+            public uint NumberOfBuffers;
+            public uint FreeBuffers;
+            public uint EventsLost;
+            public uint BuffersWritten;
+            public uint LogBuffersLost;
+            public uint RealTimeBuffersLost;
+            public IntPtr LoggerThreadId;
+            public uint LogFileNameOffset;
+            public uint LoggerNameOffset;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct EVENT_TRACE_HEADER
+        {
+            public ushort Size;
+            public ushort FieldTypeFlags;
+            public uint Version;
+            public uint ThreadId;
+            public uint ProcessId;
+            public long TimeStamp;
+            public Guid Guid;
+            public uint KernelTime;
+            public uint UserTime;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct EVENT_TRACE
+        {
+            public EVENT_TRACE_HEADER Header;
+            public uint InstanceId;
+            public uint ParentInstanceId;
+            public Guid ParentGuid;
+            public IntPtr MofData;
+            public uint MofLength;
+            public uint ClientContext;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SYSTEMTIME
+        {
+            public ushort Year, Month, DayOfWeek, Day, Hour, Minute, Second, Milliseconds;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct TIME_ZONE_INFORMATION
+        {
+            public int Bias;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)]
+            public ushort[] StandardName;
+            public SYSTEMTIME StandardDate;
+            public int StandardBias;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)]
+            public ushort[] DaylightName;
+            public SYSTEMTIME DaylightDate;
+            public int DaylightBias;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TRACE_LOGFILE_HEADER
+        {
+            public uint BufferSize;
+            public uint Version;
+            public uint ProviderVersion;
+            public uint NumberOfProcessors;
+            public long EndTime;
+            public uint TimerResolution;
+            public uint MaximumFileSize;
+            public uint LogFileMode;
+            public uint BuffersWritten;
+            public Guid LogInstanceGuid;
+            public IntPtr LoggerName;
+            public IntPtr LogFileName;
+            public TIME_ZONE_INFORMATION TimeZone;
+            public long BootTime;
+            public long PerfFreq;
+            public long StartTime;
+            public uint ReservedFlags;
+            public uint BuffersLost;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct EVENT_TRACE_LOGFILEW
+        {
+            public IntPtr LogFileName;
+            public IntPtr LoggerName;
+            public long CurrentTime;
+            public uint BuffersRead;
+            public uint ProcessTraceMode;
+            public EVENT_TRACE CurrentEvent;
+            public TRACE_LOGFILE_HEADER LogfileHeader;
+            public IntPtr BufferCallback;
+            public uint BufferSize;
+            public uint Filled;
+            public uint EventsLost;
+            public IntPtr EventRecordCallback;
+            public uint IsKernelTrace;
+            public IntPtr Context;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern IntPtr OpenFileMapping(uint dwDesiredAccess, bool bInheritHandle, string lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr MapViewOfFile(IntPtr hFileMappingObject, uint dwDesiredAccess, uint dwFileOffsetHigh, uint dwFileOffsetLow, UIntPtr dwNumberOfBytesToMap);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool UnmapViewOfFile(IntPtr lpBaseAddress);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern int StartTraceW(out ulong sessionHandle, string instanceName, IntPtr properties);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern int ControlTraceW(ulong sessionHandle, string instanceName, IntPtr properties, uint controlCode);
+
+        [DllImport("advapi32.dll")]
+        private static extern int EnableTraceEx2(ulong traceHandle, ref Guid providerId, uint controlCode, byte level, ulong matchAnyKeyword, ulong matchAllKeyword, uint timeout, IntPtr enableParameters);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern ulong OpenTraceW(ref EVENT_TRACE_LOGFILEW logfile);
+
+        [DllImport("advapi32.dll")]
+        private static extern int ProcessTrace([In] ulong[] handleArray, uint handleCount, IntPtr startTime, IntPtr endTime);
+
+        [DllImport("advapi32.dll")]
+        private static extern int CloseTrace(ulong traceHandle);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        private readonly object _lock = new object();
+        private readonly Dictionary<uint, Queue<long>> _frameTicks = new Dictionary<uint, Queue<long>>();
+        private readonly HashSet<uint> _ignoredPids = new HashSet<uint>();
+        private readonly uint _ownPid = (uint)Process.GetCurrentProcess().Id;
+
+        private bool _enabled;
+        private volatile bool _disposed;
+        private bool _etwRunning;
+        private bool _etwAccessDenied;
+        private long _nextEtwRetryTicks;
+        private ulong _sessionHandle;
+        private ulong _traceHandle = INVALID_TRACEHANDLE;
+        private Thread _etwThread;
+        private EventRecordCallback _etwCallback;
+        private string _etwStatus = "";
+        private uint _lastActiveGamePid;
+        private int _pruneCounter;
+
+        public void SetEnabled(bool enabled)
+        {
+            lock (_lock)
+            {
+                if (_disposed) return;
+                if (_enabled == enabled) return;
+                _enabled = enabled;
+                if (enabled)
+                {
+                    _etwAccessDenied = false;
+                    _nextEtwRetryTicks = 0;
+                    TryStartEtwLocked();
+                }
+                else
+                {
+                    StopEtwLocked();
+                    _frameTicks.Clear();
+                    _lastActiveGamePid = 0;
+                    _etwStatus = "";
+                }
+            }
+        }
+
+        public void Populate(MetricsSnapshot snap)
+        {
+            bool enabled;
+            lock (_lock) { enabled = _enabled && !_disposed; }
+            if (!enabled)
+            {
+                snap.Fps = double.NaN;
+                snap.FpsSource = "";
+                snap.FpsStatus = "off";
+                return;
+            }
+
+            uint fgPid = GetForegroundPid();
+
+            // 1. Prefer RTSS Shared Memory (works non-elevated with MSI Afterburner / RTSS).
+            double rtssFps;
+            if (TryReadRtss(fgPid, out rtssFps))
+            {
+                snap.Fps = rtssFps;
+                snap.FpsSource = "RTSS";
+                snap.FpsStatus = "";
+                return;
+            }
+
+            // 2. Otherwise use native DXGI / D3D9 ETW Present_Start events.
+            lock (_lock)
+            {
+                if (!_etwRunning && Stopwatch.GetTimestamp() >= _nextEtwRetryTicks)
+                    TryStartEtwLocked();
+
+                if (_etwRunning)
+                {
+                    double etwFps = ComputeEtwFpsLocked(fgPid);
+                    snap.Fps = etwFps;
+                    snap.FpsSource = double.IsNaN(etwFps) ? "" : "DXGI ETW";
+                    snap.FpsStatus = double.IsNaN(etwFps) ? "waiting for game" : "";
+                    return;
+                }
+
+                snap.Fps = double.NaN;
+                snap.FpsSource = "";
+                snap.FpsStatus = _etwAccessDenied ? "RTSS or Admin/ETW req." : _etwStatus;
+            }
+        }
+
+        private static uint GetForegroundPid()
+        {
+            try
+            {
+                IntPtr fg = NativeMethods.GetForegroundWindow();
+                if (fg == IntPtr.Zero) return 0;
+                uint pid;
+                GetWindowThreadProcessId(fg, out pid);
+                return pid;
+            }
+            catch { return 0; }
+        }
+
+        private bool TryReadRtss(uint fgPid, out double fps)
+        {
+            fps = double.NaN;
+            IntPtr hMap = IntPtr.Zero;
+            IntPtr pBase = IntPtr.Zero;
+            try
+            {
+                hMap = OpenFileMapping(FILE_MAP_READ, false, "RTSSSharedMemoryV2");
+                if (hMap == IntPtr.Zero) return false;
+
+                pBase = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, UIntPtr.Zero);
+                if (pBase == IntPtr.Zero) return false;
+
+                uint sig = unchecked((uint)Marshal.ReadInt32(pBase, 0));
+                uint ver = unchecked((uint)Marshal.ReadInt32(pBase, 4));
+                if (sig != RTSS_SIGNATURE || ver < 0x00020000) return false;
+
+                uint appEntrySize = unchecked((uint)Marshal.ReadInt32(pBase, 8));
+                uint appArrOffset = unchecked((uint)Marshal.ReadInt32(pBase, 12));
+                uint appArrSize = unchecked((uint)Marshal.ReadInt32(pBase, 16));
+                if (appEntrySize < 284 || appArrSize == 0 || appArrSize > 512 || appArrOffset < 36)
+                    return false;
+
+                uint nowMs = unchecked((uint)Environment.TickCount);
+                double fgFps = double.NaN;
+                double bestFps = double.NaN;
+                uint bestAge = uint.MaxValue;
+
+                for (uint i = 0; i < appArrSize; i++)
+                {
+                    int entryOff = unchecked((int)(appArrOffset + i * appEntrySize));
+                    uint pid = unchecked((uint)Marshal.ReadInt32(pBase, entryOff));
+                    if (pid == 0) continue;
+
+                    uint time0 = unchecked((uint)Marshal.ReadInt32(pBase, entryOff + 268));
+                    uint time1 = unchecked((uint)Marshal.ReadInt32(pBase, entryOff + 272));
+                    uint frames = unchecked((uint)Marshal.ReadInt32(pBase, entryOff + 276));
+
+                    uint age = unchecked(nowMs - time1);
+                    if (age > 2500 || time1 <= time0 || frames == 0) continue;
+
+                    double curFps = (frames * 1000.0) / (time1 - time0);
+                    if (curFps <= 0 || curFps > 2000) continue;
+
+                    if (pid == fgPid)
+                    {
+                        fgFps = curFps;
+                        break;
+                    }
+                    if (age < bestAge)
+                    {
+                        bestAge = age;
+                        bestFps = curFps;
+                    }
+                }
+
+                if (!double.IsNaN(fgFps)) { fps = fgFps; return true; }
+                if (!double.IsNaN(bestFps)) { fps = bestFps; return true; }
+                return false;
+            }
+            catch { return false; }
+            finally
+            {
+                if (pBase != IntPtr.Zero) UnmapViewOfFile(pBase);
+                if (hMap != IntPtr.Zero) CloseHandle(hMap);
+            }
+        }
+
+        private static IntPtr AllocTraceProperties(out uint totalSize)
+        {
+            uint structSize = (uint)Marshal.SizeOf(typeof(EVENT_TRACE_PROPERTIES));
+            uint nameBytes = (uint)((EtwSessionName.Length + 1) * 2);
+            totalSize = structSize + nameBytes;
+            IntPtr ptr = Marshal.AllocHGlobal((int)totalSize);
+            byte[] zeros = new byte[totalSize];
+            Marshal.Copy(zeros, 0, ptr, (int)totalSize);
+
+            var props = new EVENT_TRACE_PROPERTIES();
+            props.Wnode.BufferSize = totalSize;
+            props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+            props.Wnode.ClientContext = 1; // QPC clock
+            props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+            props.BufferSize = 64; // KB
+            props.MinimumBuffers = 2;
+            props.MaximumBuffers = 8;
+            props.FlushTimer = 1;
+            props.LoggerNameOffset = structSize;
+            Marshal.StructureToPtr(props, ptr, false);
+
+            byte[] nameBuf = Encoding.Unicode.GetBytes(EtwSessionName + "\0");
+            Marshal.Copy(nameBuf, 0, new IntPtr(ptr.ToInt64() + structSize), nameBuf.Length);
+            return ptr;
+        }
+
+        private void TryStartEtwLocked()
+        {
+            if (_etwRunning || _disposed) return;
+
+            uint propSize;
+            IntPtr props = AllocTraceProperties(out propSize);
+            try
+            {
+                // Clean up any stale session from an earlier crashed run.
+                ControlTraceW(0, EtwSessionName, props, EVENT_TRACE_CONTROL_STOP);
+
+                Marshal.FreeHGlobal(props);
+                props = AllocTraceProperties(out propSize);
+
+                ulong sessionHandle;
+                int err = StartTraceW(out sessionHandle, EtwSessionName, props);
+                if (err == ERROR_ALREADY_EXISTS)
+                {
+                    ControlTraceW(0, EtwSessionName, props, EVENT_TRACE_CONTROL_STOP);
+                    Marshal.FreeHGlobal(props);
+                    props = AllocTraceProperties(out propSize);
+                    err = StartTraceW(out sessionHandle, EtwSessionName, props);
+                }
+
+                if (err == ERROR_ACCESS_DENIED)
+                {
+                    _etwAccessDenied = true;
+                    _etwStatus = "needs Admin/ETW";
+                    _nextEtwRetryTicks = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 30;
+                    return;
+                }
+
+                if (err != ERROR_SUCCESS)
+                {
+                    _etwStatus = "ETW err " + err;
+                    _nextEtwRetryTicks = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 30;
+                    return;
+                }
+
+                _sessionHandle = sessionHandle;
+                Guid dxgi = DxgiProviderGuid;
+                Guid d3d9 = D3d9ProviderGuid;
+                EnableTraceEx2(sessionHandle, ref dxgi, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 4, 0, 0, 0, IntPtr.Zero);
+                EnableTraceEx2(sessionHandle, ref d3d9, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 4, 0, 0, 0, IntPtr.Zero);
+
+                _etwCallback = OnEventRecord;
+                var logfile = new EVENT_TRACE_LOGFILEW();
+                IntPtr loggerNamePtr = Marshal.StringToHGlobalUni(EtwSessionName);
+                try
+                {
+                    logfile.LoggerName = loggerNamePtr;
+                    logfile.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+                    logfile.EventRecordCallback = Marshal.GetFunctionPointerForDelegate(_etwCallback);
+                    ulong traceHandle = OpenTraceW(ref logfile);
+                    if (traceHandle == INVALID_TRACEHANDLE)
+                    {
+                        ControlTraceW(_sessionHandle, EtwSessionName, props, EVENT_TRACE_CONTROL_STOP);
+                        _sessionHandle = 0;
+                        _etwStatus = "OpenTrace failed";
+                        _nextEtwRetryTicks = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 30;
+                        return;
+                    }
+                    _traceHandle = traceHandle;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(loggerNamePtr);
+                }
+
+                _etwRunning = true;
+                _etwAccessDenied = false;
+                _etwStatus = "";
+
+                ulong handleForThread = _traceHandle;
+                _etwThread = new Thread(() =>
+                {
+                    try { ProcessTrace(new ulong[] { handleForThread }, 1, IntPtr.Zero, IntPtr.Zero); }
+                    catch { }
+                });
+                _etwThread.IsBackground = true;
+                _etwThread.Name = "SysPulse-FPS-ETW";
+                _etwThread.Start();
+            }
+            catch (Exception ex)
+            {
+                _etwStatus = "ETW unavailable";
+                _nextEtwRetryTicks = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 30;
+                Debug.WriteLine("ETW FPS error: " + ex.Message);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(props);
+            }
+        }
+
+        private void StopEtwLocked()
+        {
+            if (!_etwRunning && _sessionHandle == 0 && _traceHandle == INVALID_TRACEHANDLE)
+                return;
+
+            _etwRunning = false;
+            ulong th = _traceHandle;
+            _traceHandle = INVALID_TRACEHANDLE;
+            ulong sh = _sessionHandle;
+            _sessionHandle = 0;
+
+            if (th != INVALID_TRACEHANDLE)
+            {
+                try { CloseTrace(th); } catch { }
+            }
+
+            uint propSize;
+            IntPtr props = AllocTraceProperties(out propSize);
+            try
+            {
+                ControlTraceW(sh, EtwSessionName, props, EVENT_TRACE_CONTROL_STOP);
+            }
+            catch { }
+            finally
+            {
+                Marshal.FreeHGlobal(props);
+            }
+        }
+
+        private void OnEventRecord(IntPtr recordPtr)
+        {
+            if (recordPtr == IntPtr.Zero) return;
+
+            // Read directly from EVENT_HEADER prefix (zero allocations per frame).
+            ushort eventId = unchecked((ushort)Marshal.ReadInt16(recordPtr, 40));
+            if (eventId != EVENT_ID_DXGI_PRESENT_START && eventId != EVENT_ID_D3D9_PRESENT_START)
+                return;
+
+            uint p0 = unchecked((uint)Marshal.ReadInt32(recordPtr, 24));
+            bool isDxgi = (eventId == EVENT_ID_DXGI_PRESENT_START && p0 == 0xca11c036u);
+            bool isD3d9 = (eventId == EVENT_ID_D3D9_PRESENT_START && p0 == 0x783aca0au);
+            if (!isDxgi && !isD3d9) return;
+
+            uint pid = unchecked((uint)Marshal.ReadInt32(recordPtr, 12));
+            if (pid == 0 || pid == _ownPid) return;
+
+            long now = Stopwatch.GetTimestamp();
+            long cutoff = now - Stopwatch.Frequency;
+
+            lock (_lock)
+            {
+                Queue<long> q;
+                if (!_frameTicks.TryGetValue(pid, out q))
+                {
+                    q = new Queue<long>(128);
+                    _frameTicks[pid] = q;
+                }
+                q.Enqueue(now);
+                while (q.Count > 0 && q.Peek() < cutoff)
+                    q.Dequeue();
+
+                // Guard against unbounded memory if a game/app runs > 2000 FPS
+                while (q.Count > 2048)
+                    q.Dequeue();
+            }
+        }
+
+        private bool IsIgnoredSystemPid(uint pid)
+        {
+            if (pid == 0 || pid == _ownPid) return true;
+            if (_ignoredPids.Contains(pid)) return true;
+            try
+            {
+                using (var p = Process.GetProcessById((int)pid))
+                {
+                    string n = (p.ProcessName ?? "").ToLowerInvariant();
+                    if (n == "dwm" || n == "explorer" || n == "csrss" || n == "svchost" || n == "powershell")
+                    {
+                        _ignoredPids.Add(pid);
+                        return true;
+                    }
+                }
+            }
+            catch { return true; }
+            return false;
+        }
+
+        private double ComputeEtwFpsLocked(uint fgPid)
+        {
+            long now = Stopwatch.GetTimestamp();
+            long cutoff = now - Stopwatch.Frequency;
+            long staleCutoff = now - (long)(Stopwatch.Frequency * 1.5);
+
+            // Periodically prune exited/idle processes.
+            if (++_pruneCounter >= 10)
+            {
+                _pruneCounter = 0;
+                var stale = new List<uint>();
+                foreach (var kv in _frameTicks)
+                {
+                    while (kv.Value.Count > 0 && kv.Value.Peek() < staleCutoff)
+                        kv.Value.Dequeue();
+                    if (kv.Value.Count == 0) stale.Add(kv.Key);
+                }
+                foreach (uint k in stale) _frameTicks.Remove(k);
+            }
+
+            // Prefer the foreground window if it is actively presenting frames.
+            if (fgPid != 0 && !IsIgnoredSystemPid(fgPid))
+            {
+                Queue<long> fgQ;
+                if (_frameTicks.TryGetValue(fgPid, out fgQ))
+                {
+                    while (fgQ.Count > 0 && fgQ.Peek() < cutoff) fgQ.Dequeue();
+                    if (fgQ.Count > 0)
+                    {
+                        _lastActiveGamePid = fgPid;
+                        return fgQ.Count;
+                    }
+                }
+            }
+
+            // Fallback to the last active presenting game (e.g. multi-monitor focus on browser/chat).
+            if (_lastActiveGamePid != 0)
+            {
+                Queue<long> q;
+                if (_frameTicks.TryGetValue(_lastActiveGamePid, out q))
+                {
+                    while (q.Count > 0 && q.Peek() < cutoff) q.Dequeue();
+                    if (q.Count > 0) return q.Count;
+                }
+                _lastActiveGamePid = 0;
+            }
+
+            // Otherwise pick the highest-rate non-system process currently presenting frames.
+            uint bestPid = 0;
+            int bestCount = 0;
+            foreach (var kv in _frameTicks)
+            {
+                if (IsIgnoredSystemPid(kv.Key)) continue;
+                while (kv.Value.Count > 0 && kv.Value.Peek() < cutoff) kv.Value.Dequeue();
+                if (kv.Value.Count > bestCount)
+                {
+                    bestCount = kv.Value.Count;
+                    bestPid = kv.Key;
+                }
+            }
+
+            if (bestPid != 0 && bestCount > 0)
+            {
+                _lastActiveGamePid = bestPid;
+                return bestCount;
+            }
+            return double.NaN;
+        }
+
+        public void Dispose()
+        {
+            lock (_lock)
+            {
+                _disposed = true;
+                _enabled = false;
+                StopEtwLocked();
+                _frameTicks.Clear();
             }
         }
     }
@@ -955,8 +1614,8 @@ namespace SysPulse
         // UI elements
         private Border _rootBorder;
         private Border _divider;
-        private TextBlock _cpuLbl, _gpuLbl, _ramLbl;
-        private TextBlock _cpuVal, _gpuVal, _ramVal;
+        private TextBlock _cpuLbl, _gpuLbl, _ramLbl, _fpsLbl;
+        private TextBlock _cpuVal, _gpuVal, _ramVal, _fpsVal;
         private TextBlock _cpuTempVal, _gpuTempVal;
         private TextBlock _upArrow, _downArrow, _upVal, _downVal;
         private WpfRect _cpuBarTrack, _gpuBarTrack, _ramBarTrack;
@@ -989,12 +1648,13 @@ namespace SysPulse
 
         // Tooltip elements
         private Border _tooltipBorder;
-        private TextBlock _ttGpuLine, _ttCpuLine, _ttRamLine, _ttNetLine, _ttNicLine;
+        private TextBlock _ttGpuLine, _ttCpuLine, _ttRamLine, _ttFpsLine, _ttNetLine, _ttNicLine;
 
         public OverlayWindow(AppSettings settings)
         {
             _settings = settings;
             _monitor = new SystemMonitor();
+            _monitor.SetFpsEnabled(_settings.ShowFps);
 
             Title = "SysPulse";
             WindowStyle = WindowStyle.None;
@@ -1067,6 +1727,7 @@ namespace SysPulse
             _ttCpuLine = MakeTooltipLine(true);
             _ttGpuLine = MakeTooltipLine(false);
             _ttRamLine = MakeTooltipLine(false);
+            _ttFpsLine = MakeTooltipLine(false);
             _ttNetLine = MakeTooltipLine(false);
             _ttNicLine = MakeTooltipLine(false);
             _ttNicLine.Opacity = 0.72;
@@ -1075,6 +1736,7 @@ namespace SysPulse
             sp.Children.Add(_ttCpuLine);
             sp.Children.Add(_ttGpuLine);
             sp.Children.Add(_ttRamLine);
+            sp.Children.Add(_ttFpsLine);
             sp.Children.Add(_ttNetLine);
             sp.Children.Add(_ttNicLine);
 
@@ -1173,15 +1835,15 @@ namespace SysPulse
                     ? new SolidColorBrush(MediaColor.FromArgb(244, 30, 32, 36))
                     : new SolidColorBrush(MediaColor.FromArgb(248, 252, 253, 255));
                 _tooltipBorder.BorderBrush = _borderBrush;
-                foreach (var tb in new[] { _ttCpuLine, _ttGpuLine, _ttRamLine, _ttNetLine, _ttNicLine })
+                foreach (var tb in new[] { _ttCpuLine, _ttGpuLine, _ttRamLine, _ttFpsLine, _ttNetLine, _ttNicLine })
                     tb.Foreground = _valueBrush;
             }
         }
 
         private void BuildUI()
         {
-            _cpuLbl = _gpuLbl = _ramLbl = null;
-            _cpuVal = _gpuVal = _ramVal = null;
+            _cpuLbl = _gpuLbl = _ramLbl = _fpsLbl = null;
+            _cpuVal = _gpuVal = _ramVal = _fpsVal = null;
             _cpuTempVal = _gpuTempVal = null;
             _upArrow = _downArrow = _upVal = _downVal = null;
             _cpuBarTrack = _gpuBarTrack = _ramBarTrack = null;
@@ -1345,6 +2007,38 @@ namespace SysPulse
                 cells.Add(CreateMetricCell("RAM", true, false,
                     out _ramLbl, out _ramVal, out unusedTemp,
                     out _ramBarTrack, out _ramBarFill, valW, tempW, compact));
+            }
+            if (_settings.ShowFps)
+            {
+                var fpsRow = new StackPanel
+                {
+                    Orientation = MediaOrientation.Horizontal,
+                    VerticalAlignment = MediaVerticalAlignment.Center
+                };
+                _fpsLbl = new TextBlock
+                {
+                    Text = "FPS",
+                    FontFamily = LabelFont,
+                    FontSize = compact ? 9.5 : 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = _labelBrush,
+                    VerticalAlignment = MediaVerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, compact ? 3 : 4, 0)
+                };
+                _fpsVal = new TextBlock
+                {
+                    Text = " --",
+                    FontFamily = MonoFont,
+                    FontSize = compact ? 10.5 : 11.5,
+                    FontWeight = FontWeights.Medium,
+                    Foreground = _valueBrush,
+                    Width = compact ? 29 : 32,
+                    TextAlignment = TextAlignment.Right,
+                    VerticalAlignment = MediaVerticalAlignment.Center
+                };
+                fpsRow.Children.Add(_fpsLbl);
+                fpsRow.Children.Add(_fpsVal);
+                cells.Add(fpsRow);
             }
 
             for (int i = 0; i < cells.Count; i++)
@@ -1562,6 +2256,12 @@ namespace SysPulse
                 _ramVal.Text = string.Format("{0,3:0}%", s.RamPercent);
                 SetBar(_ramBarTrack, _ramBarFill, s.RamPercent);
             }
+            if (_fpsVal != null)
+            {
+                _fpsVal.Text = !double.IsNaN(s.Fps)
+                    ? string.Format("{0,3:0}", Math.Round(s.Fps))
+                    : " --";
+            }
             if (_gpuVal != null)
             {
                 _gpuVal.Text = s.GpuAvailable ? string.Format("{0,3:0}%", s.GpuPercent) : " --%";
@@ -1602,6 +2302,14 @@ namespace SysPulse
 
             _ttRamLine.Text = string.Format("RAM   {0,5:0.0}%  {1:0.0}/{2:0.0} GB",
                 s.RamPercent, s.RamUsedGb, s.RamTotalGb);
+            if (!double.IsNaN(s.Fps))
+                _ttFpsLine.Text = string.Format("FPS   {0,5:0}    ({1})", Math.Round(s.Fps), s.FpsSource);
+            else if (!_settings.ShowFps)
+                _ttFpsLine.Text = "FPS     off    (enable in Show Metrics)";
+            else
+                _ttFpsLine.Text = string.Format("FPS      --    ({0})",
+                    string.IsNullOrEmpty(s.FpsStatus) ? "waiting for game" : s.FpsStatus);
+            _ttFpsLine.Visibility = _settings.ShowFps ? Visibility.Visible : Visibility.Collapsed;
             _ttNetLine.Text = string.Format("NET   ↓ {0}   ↑ {1}",
                 FormatRate(s.NetDownBytesPerSec), FormatRate(s.NetUpBytesPerSec));
 
@@ -2198,6 +2906,8 @@ namespace SysPulse
                         _settings.Save();
                         if (refreshCpuTemp && next)
                             _monitor.RequestCpuTempRefreshNow();
+                        _monitor.SetFpsEnabled(_settings.ShowFps);
+                        UpdateMetrics();
                         RebuildVisuals();
                         syncMetricItems();
                     };
@@ -2210,6 +2920,7 @@ namespace SysPulse
             metricsMenu.DropDownItems.Add(makeMetricItem("GPU Usage", () => _settings.ShowGpuUsage, v => _settings.ShowGpuUsage = v, false));
             metricsMenu.DropDownItems.Add(makeMetricItem("GPU Temperature", () => _settings.ShowGpuTemp, v => _settings.ShowGpuTemp = v, false));
             metricsMenu.DropDownItems.Add(makeMetricItem("RAM Usage", () => _settings.ShowRamUsage, v => _settings.ShowRamUsage = v, false));
+            metricsMenu.DropDownItems.Add(makeMetricItem("Game FPS", () => _settings.ShowFps, v => _settings.ShowFps = v, false));
             metricsMenu.DropDownItems.Add(new WinForms.ToolStripSeparator());
             metricsMenu.DropDownItems.Add(makeMetricItem("Download Speed", () => _settings.ShowNetDown, v => _settings.ShowNetDown = v, false));
             metricsMenu.DropDownItems.Add(makeMetricItem("Upload Speed", () => _settings.ShowNetUp, v => _settings.ShowNetUp = v, false));
@@ -2222,10 +2933,13 @@ namespace SysPulse
                 _settings.ShowGpuUsage = true;
                 _settings.ShowGpuTemp = true;
                 _settings.ShowRamUsage = true;
+                _settings.ShowFps = true;
                 _settings.ShowNetDown = true;
                 _settings.ShowNetUp = true;
                 _settings.Save();
                 _monitor.RequestCpuTempRefreshNow();
+                _monitor.SetFpsEnabled(true);
+                UpdateMetrics();
                 RebuildVisuals();
                 syncMetricItems();
             };
