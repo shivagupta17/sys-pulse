@@ -17,6 +17,7 @@ On PCs with **Windows 11 Smart App Control** enabled, unsigned locally compiled 
 - **Custom metric visibility (`Show Metrics`):** toggle CPU Usage, CPU Temperature, GPU Usage, GPU Temperature, RAM Usage, Download Speed, and Upload Speed independently (for example, show only GPU usage + download/upload speeds)
 - **Independent temperature units (`Temperature Units`):** choose °C or °F separately for CPU and GPU temperatures (with subtle warm/hot color thresholds at 75°C / 90°C)
 - **Docked to Taskbar** by default (sits cleanly left of the Windows 11 system tray) or switchable to **Floating** mode (drag anywhere across monitors)
+- **Multi-Monitor support (`Screen`):** move the taskbar/floating overlay to any connected display (`Main Screen` by default), with automatic fallback if a display is disconnected and per-monitor fullscreen detection
 - **Two layouts:** `Single-Line` pill or `Two-Row Compact` stack
 - **Auto Dark/Light theme** matching Windows 11 (`SystemUsesLightTheme`), with manual Light/Dark override
 - **Tabular monospace digits** so numbers never jitter horizontally

@@ -63,6 +63,7 @@ namespace SysPulse
         public bool HideInFullscreen = true;
         public bool ClickThrough = false;
         public bool ShowUsageBars = true;
+        public string TargetScreen = "Primary";
         public int TaskbarOffsetX = 10;
         public double FloatX = double.NaN;
         public double FloatY = double.NaN;
@@ -178,6 +179,9 @@ namespace SysPulse
                             bool sb;
                             if (bool.TryParse(val, out sb)) s.ShowUsageBars = sb;
                             break;
+                        case "TargetScreen":
+                            if (!string.IsNullOrEmpty(val)) s.TargetScreen = val;
+                            break;
                         case "TaskbarOffsetX":
                             int ox;
                             if (int.TryParse(val, out ox)) s.TaskbarOffsetX = Math.Max(0, Math.Min(4000, ox));
@@ -233,6 +237,7 @@ namespace SysPulse
                 sb.AppendLine("HideInFullscreen=" + HideInFullscreen);
                 sb.AppendLine("ClickThrough=" + ClickThrough);
                 sb.AppendLine("ShowUsageBars=" + ShowUsageBars);
+                sb.AppendLine("TargetScreen=" + (string.IsNullOrEmpty(TargetScreen) ? "Primary" : TargetScreen));
                 sb.AppendLine("TaskbarOffsetX=" + TaskbarOffsetX);
                 if (!double.IsNaN(FloatX))
                     sb.AppendLine("FloatX=" + FloatX.ToString("F0", CultureInfo.InvariantCulture));
@@ -893,11 +898,19 @@ namespace SysPulse
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern IntPtr FindWindowEx(IntPtr hwndParent, IntPtr hwndChildAfter, string lpszClass, string lpszWindow);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetDpiForWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
@@ -1684,15 +1697,89 @@ namespace SysPulse
                 : 1.0;
         }
 
-        private bool IsFullscreenOnPrimary()
+        private WinForms.Screen ResolveTargetScreen()
+        {
+            string target = _settings.TargetScreen;
+            if (string.IsNullOrEmpty(target) || string.Equals(target, "Primary", StringComparison.OrdinalIgnoreCase))
+                return WinForms.Screen.PrimaryScreen;
+
+            foreach (var scr in WinForms.Screen.AllScreens)
+            {
+                if (string.Equals(scr.DeviceName, target, StringComparison.OrdinalIgnoreCase))
+                    return scr;
+            }
+            return WinForms.Screen.PrimaryScreen;
+        }
+
+        private IntPtr FindTaskbarForScreen(WinForms.Screen targetScreen)
+        {
+            if (targetScreen == null || targetScreen.Primary)
+                return NativeMethods.FindWindow("Shell_TrayWnd", null);
+
+            IntPtr found = IntPtr.Zero;
+            NativeMethods.EnumWindows((hWnd, lp) =>
+            {
+                var cls = new StringBuilder(64);
+                NativeMethods.GetClassName(hWnd, cls, cls.Capacity);
+                if (cls.ToString() != "Shell_SecondaryTrayWnd") return true;
+
+                try
+                {
+                    var scr = WinForms.Screen.FromHandle(hWnd);
+                    if (scr != null && string.Equals(scr.DeviceName, targetScreen.DeviceName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        found = hWnd;
+                        return false;
+                    }
+                }
+                catch { }
+                return true;
+            }, IntPtr.Zero);
+
+            return found;
+        }
+
+        private double GetWindowDpiScale(IntPtr hwnd, double fallback)
+        {
+            if (hwnd == IntPtr.Zero) return fallback;
+            try
+            {
+                uint dpi = NativeMethods.GetDpiForWindow(hwnd);
+                if (dpi >= 72 && dpi <= 480) return dpi / 96.0;
+            }
+            catch { }
+            return fallback;
+        }
+
+        private static string FormatScreenLabel(WinForms.Screen scr)
+        {
+            string size = string.Format("{0}×{1}", scr.Bounds.Width, scr.Bounds.Height);
+            if (scr.Primary) return string.Format("Main Screen ({0})", size);
+
+            string dev = scr.DeviceName ?? "Display";
+            int idx = dev.LastIndexOf("DISPLAY", StringComparison.OrdinalIgnoreCase);
+            string friendly = idx >= 0 ? "Display " + dev.Substring(idx + 7) : dev;
+            return string.Format("{0} ({1})", friendly, size);
+        }
+
+        private void SwitchTargetScreen(string screenKey)
+        {
+            _settings.TargetScreen = string.IsNullOrEmpty(screenKey) ? "Primary" : screenKey;
+            _settings.FloatX = double.NaN;
+            _settings.FloatY = double.NaN;
+            _settings.Save();
+
+            if (_settings.Mode == DisplayMode.Taskbar)
+                RepositionOnTaskbar();
+            else
+                RestoreFloatingPosition();
+        }
+
+        private bool IsFullscreenOnTargetScreen(WinForms.Screen targetScreen)
         {
             try
             {
-                int quns;
-                if (NativeMethods.SHQueryUserNotificationState(out quns) == 0 &&
-                    quns == NativeMethods.QUNS_RUNNING_D3D_FULL_SCREEN)
-                    return true;
-
+                if (targetScreen == null) targetScreen = WinForms.Screen.PrimaryScreen;
                 IntPtr fg = NativeMethods.GetForegroundWindow();
                 if (fg == IntPtr.Zero || fg == _hwnd) return false;
 
@@ -1703,14 +1790,23 @@ namespace SysPulse
                     c == "Progman" || c == "WorkerW")
                     return false;
 
+                var fgScreen = WinForms.Screen.FromHandle(fg);
+                if (fgScreen == null || !string.Equals(fgScreen.DeviceName, targetScreen.DeviceName, StringComparison.OrdinalIgnoreCase))
+                    return false;
+
+                int quns;
+                if (NativeMethods.SHQueryUserNotificationState(out quns) == 0 &&
+                    quns == NativeMethods.QUNS_RUNNING_D3D_FULL_SCREEN)
+                    return true;
+
                 NativeMethods.RECT r;
                 if (!NativeMethods.GetWindowRect(fg, out r)) return false;
 
-                var primary = WinForms.Screen.PrimaryScreen.Bounds;
-                return r.Left <= primary.Left &&
-                       r.Top <= primary.Top &&
-                       r.Right >= primary.Right &&
-                       r.Bottom >= primary.Bottom;
+                var bounds = targetScreen.Bounds;
+                return r.Left <= bounds.Left &&
+                       r.Top <= bounds.Top &&
+                       r.Right >= bounds.Right &&
+                       r.Bottom >= bounds.Bottom;
             }
             catch { return false; }
         }
@@ -1719,26 +1815,33 @@ namespace SysPulse
         {
             if (_hwnd == IntPtr.Zero) return;
 
+            var targetScreen = ResolveTargetScreen();
             bool shouldHide = false;
-            if (_settings.HideInFullscreen && IsFullscreenOnPrimary())
+            if (_settings.HideInFullscreen && IsFullscreenOnTargetScreen(targetScreen))
                 shouldHide = true;
 
             if (_settings.Mode == DisplayMode.Taskbar)
             {
-                IntPtr taskbar = NativeMethods.FindWindow("Shell_TrayWnd", null);
-                if (taskbar == IntPtr.Zero || !NativeMethods.IsWindowVisible(taskbar))
+                IntPtr taskbar = FindTaskbarForScreen(targetScreen);
+                if (taskbar != IntPtr.Zero)
                 {
-                    shouldHide = true;
-                }
-                else
-                {
-                    NativeMethods.RECT tbRect;
-                    if (NativeMethods.GetWindowRect(taskbar, out tbRect))
+                    if (!NativeMethods.IsWindowVisible(taskbar))
                     {
-                        var primary = WinForms.Screen.PrimaryScreen.Bounds;
-                        // Taskbar auto-hidden off-screen
-                        if (tbRect.Top >= primary.Bottom - 4)
-                            shouldHide = true;
+                        shouldHide = true;
+                    }
+                    else
+                    {
+                        NativeMethods.RECT tbRect;
+                        if (NativeMethods.GetWindowRect(taskbar, out tbRect))
+                        {
+                            var b = targetScreen.Bounds;
+                            // Taskbar auto-hidden off-screen on any edge
+                            if (tbRect.Top >= b.Bottom - 4 ||
+                                tbRect.Bottom <= b.Top + 4 ||
+                                tbRect.Left >= b.Right - 4 ||
+                                tbRect.Right <= b.Left + 4)
+                                shouldHide = true;
+                        }
                     }
                 }
             }
@@ -1777,39 +1880,82 @@ namespace SysPulse
         {
             if (_hwnd == IntPtr.Zero || _hiddenForFullscreen) return;
 
-            IntPtr taskbar = NativeMethods.FindWindow("Shell_TrayWnd", null);
-            if (taskbar == IntPtr.Zero) return;
+            var targetScreen = ResolveTargetScreen();
+            IntPtr taskbar = FindTaskbarForScreen(targetScreen);
 
-            NativeMethods.RECT tbRect;
-            if (!NativeMethods.GetWindowRect(taskbar, out tbRect)) return;
+            double fallbackDpiX = GetDpiScaleX();
+            double fallbackDpiY = GetDpiScaleY();
+            double dpiX = GetWindowDpiScale(taskbar, fallbackDpiX);
+            double dpiY = GetWindowDpiScale(taskbar, fallbackDpiY);
 
-            IntPtr notify = NativeMethods.FindWindowEx(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
-            NativeMethods.RECT notifyRect = new NativeMethods.RECT
-            {
-                Left = tbRect.Right - 200,
-                Top = tbRect.Top,
-                Right = tbRect.Right,
-                Bottom = tbRect.Bottom
-            };
-            if (notify != IntPtr.Zero)
-                NativeMethods.GetWindowRect(notify, out notifyRect);
-
-            double dpiX = GetDpiScaleX();
-            double dpiY = GetDpiScaleY();
             double logicalW = ActualWidth > 1 ? ActualWidth : DesiredSize.Width;
             double logicalH = ActualHeight > 1 ? ActualHeight : DesiredSize.Height;
             int winW = Math.Max(1, (int)Math.Round(logicalW * dpiX));
             int winH = Math.Max(1, (int)Math.Round(logicalH * dpiY));
-
             if (winW <= 1 || winH <= 1) return;
+
+            // If Windows has taskbars turned off on this secondary monitor, fall back to its bottom-right work area.
+            if (taskbar == IntPtr.Zero)
+            {
+                var wa = targetScreen.WorkingArea;
+                int offsetPxFb = (int)Math.Round(_settings.TaskbarOffsetX * fallbackDpiX);
+                int fbX = wa.Right - offsetPxFb - winW;
+                int fbY = wa.Bottom - winH - 6;
+                fbX = Math.Max(wa.Left + 4, Math.Min(wa.Right - winW - 2, fbX));
+                NativeMethods.SetWindowPos(_hwnd, NativeMethods.HWND_TOPMOST,
+                    fbX, fbY, 0, 0,
+                    NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+                return;
+            }
+
+            NativeMethods.RECT tbRect;
+            if (!NativeMethods.GetWindowRect(taskbar, out tbRect)) return;
+
+            int anchorX;
+            int maxRightX;
+            if (targetScreen.Primary)
+            {
+                IntPtr notify = NativeMethods.FindWindowEx(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
+                NativeMethods.RECT notifyRect = new NativeMethods.RECT
+                {
+                    Left = tbRect.Right - (int)Math.Round(200 * dpiX),
+                    Top = tbRect.Top,
+                    Right = tbRect.Right,
+                    Bottom = tbRect.Bottom
+                };
+                if (notify != IntPtr.Zero)
+                    NativeMethods.GetWindowRect(notify, out notifyRect);
+
+                anchorX = notifyRect.Left;
+                maxRightX = notifyRect.Left - winW - 2;
+            }
+            else
+            {
+                // Windows 11 secondary taskbars render the clock via XAML (no TrayNotifyWnd).
+                // Reserve space for the clock on the right edge; Shift+Drag fine-tunes freely.
+                IntPtr notify = NativeMethods.FindWindowEx(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
+                if (notify != IntPtr.Zero)
+                {
+                    NativeMethods.RECT notifyRect;
+                    if (NativeMethods.GetWindowRect(notify, out notifyRect))
+                        anchorX = notifyRect.Left;
+                    else
+                        anchorX = tbRect.Right - (int)Math.Round(92 * dpiX);
+                }
+                else
+                {
+                    anchorX = tbRect.Right - (int)Math.Round(92 * dpiX);
+                }
+                maxRightX = tbRect.Right - winW - 2;
+            }
 
             int tbHeight = tbRect.Bottom - tbRect.Top;
             int offsetPx = (int)Math.Round(_settings.TaskbarOffsetX * dpiX);
-            int targetX = notifyRect.Left - offsetPx - winW;
+            int targetX = anchorX - offsetPx - winW;
             int targetY = tbRect.Top + (tbHeight - winH) / 2;
 
             // Clamp inside taskbar horizontal bounds
-            targetX = Math.Max(tbRect.Left + 8, Math.Min(notifyRect.Left - winW - 2, targetX));
+            targetX = Math.Max(tbRect.Left + 8, Math.Min(maxRightX, targetX));
 
             NativeMethods.SetWindowPos(_hwnd, NativeMethods.HWND_TOPMOST,
                 targetX, targetY, 0, 0,
@@ -1819,7 +1965,8 @@ namespace SysPulse
         private void RestoreFloatingPosition()
         {
             if (_hwnd == IntPtr.Zero) return;
-            var primary = WinForms.Screen.PrimaryScreen.WorkingArea;
+            var targetScreen = ResolveTargetScreen();
+            var wa = targetScreen.WorkingArea;
             double dpiX = GetDpiScaleX();
             double dpiY = GetDpiScaleY();
             int winW = Math.Max(1, (int)Math.Round(ActualWidth * dpiX));
@@ -1833,8 +1980,8 @@ namespace SysPulse
             }
             else
             {
-                x = primary.Right - winW - 24;
-                y = primary.Bottom - winH - 18;
+                x = wa.Right - winW - 24;
+                y = wa.Bottom - winH - 18;
             }
 
             // Ensure position is on at least one screen
@@ -1849,8 +1996,8 @@ namespace SysPulse
             }
             if (!visible)
             {
-                x = primary.Right - winW - 24;
-                y = primary.Bottom - winH - 18;
+                x = wa.Right - winW - 24;
+                y = wa.Bottom - winH - 18;
             }
 
             NativeMethods.SetWindowPos(_hwnd, NativeMethods.HWND_TOPMOST,
@@ -1870,6 +2017,9 @@ namespace SysPulse
                     {
                         _settings.FloatX = r.Left;
                         _settings.FloatY = r.Top;
+                        var curScr = WinForms.Screen.FromHandle(_hwnd);
+                        if (curScr != null)
+                            _settings.TargetScreen = curScr.Primary ? "Primary" : curScr.DeviceName;
                         _settings.Save();
                     }
                 }
@@ -1977,6 +2127,26 @@ namespace SysPulse
             };
             modeMenu.DropDownItems.Add(mReset);
             menu.Items.Add(modeMenu);
+
+            // Screen submenu (multi-monitor support; Main Screen is default)
+            var screenMenu = new WinForms.ToolStripMenuItem("Screen");
+            var activeScreen = ResolveTargetScreen();
+            var screens = new List<WinForms.Screen>(WinForms.Screen.AllScreens);
+            screens.Sort((a, b) =>
+            {
+                if (a.Primary != b.Primary) return a.Primary ? -1 : 1;
+                int cmp = a.Bounds.X.CompareTo(b.Bounds.X);
+                return cmp != 0 ? cmp : a.Bounds.Y.CompareTo(b.Bounds.Y);
+            });
+            foreach (var scr in screens)
+            {
+                string key = scr.Primary ? "Primary" : scr.DeviceName;
+                bool isSelected = string.Equals(scr.DeviceName, activeScreen.DeviceName, StringComparison.OrdinalIgnoreCase);
+                var item = new WinForms.ToolStripMenuItem(FormatScreenLabel(scr)) { Checked = isSelected };
+                item.Click += (s, e) => SwitchTargetScreen(key);
+                screenMenu.DropDownItems.Add(item);
+            }
+            menu.Items.Add(screenMenu);
 
             // Layout submenu
             var layoutMenu = new WinForms.ToolStripMenuItem("Layout");
