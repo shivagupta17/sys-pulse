@@ -36,6 +36,7 @@ $argsList = @(
     '/r:System.Xaml.dll',
     '/r:System.Windows.Forms.dll',
     '/r:System.Drawing.dll',
+    '/r:System.Management.dll',
     $src
 )
 

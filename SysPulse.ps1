@@ -49,7 +49,8 @@ $refs = @(
     (Join-Path $wpfDir 'WindowsBase.dll'),
     'System.Xaml.dll',
     'System.Windows.Forms.dll',
-    'System.Drawing.dll'
+    'System.Drawing.dll',
+    'System.Management.dll'
 )
 
 $source = Get-Content -Path $csPath -Raw -Encoding UTF8

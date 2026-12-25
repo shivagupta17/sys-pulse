@@ -1,5 +1,5 @@
 // SysPulse — Minimalist Windows 11 System Metrics Overlay
-// Monitors CPU, GPU (NVML + PDH fallback), RAM, and Network Upload/Download speed.
+// Monitors CPU (usage + temp), GPU (NVML usage + temp), RAM, and Network Upload/Download speed.
 // Zero third-party dependencies, zero explorer.exe injection. Built with .NET Framework csc.exe.
 
 using System;
@@ -9,6 +9,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
+using System.Management;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -41,6 +42,7 @@ namespace SysPulse
     public enum LayoutMode { SingleLine, TwoRow }
     public enum ThemeMode { Auto, Light, Dark }
     public enum NetUnitMode { Bytes, Bits }
+    public enum TempUnitMode { Celsius, Fahrenheit }
 
     public sealed class AppSettings
     {
@@ -48,6 +50,15 @@ namespace SysPulse
         public LayoutMode Layout = LayoutMode.SingleLine;
         public ThemeMode Theme = ThemeMode.Auto;
         public NetUnitMode NetUnit = NetUnitMode.Bytes;
+        public TempUnitMode CpuTempUnit = TempUnitMode.Celsius;
+        public TempUnitMode GpuTempUnit = TempUnitMode.Celsius;
+        public bool ShowCpuUsage = true;
+        public bool ShowCpuTemp = false;
+        public bool ShowGpuUsage = true;
+        public bool ShowGpuTemp = false;
+        public bool ShowRamUsage = true;
+        public bool ShowNetDown = true;
+        public bool ShowNetUp = true;
         public int RefreshMs = 1000;
         public bool HideInFullscreen = true;
         public bool ClickThrough = false;
@@ -55,6 +66,22 @@ namespace SysPulse
         public int TaskbarOffsetX = 10;
         public double FloatX = double.NaN;
         public double FloatY = double.NaN;
+
+        public int VisibleMetricCount
+        {
+            get
+            {
+                int n = 0;
+                if (ShowCpuUsage) n++;
+                if (ShowCpuTemp) n++;
+                if (ShowGpuUsage) n++;
+                if (ShowGpuTemp) n++;
+                if (ShowRamUsage) n++;
+                if (ShowNetDown) n++;
+                if (ShowNetUp) n++;
+                return n;
+            }
+        }
 
         public static string SettingsDir
         {
@@ -100,6 +127,40 @@ namespace SysPulse
                         case "NetUnit":
                             Enum.TryParse(val, true, out s.NetUnit);
                             break;
+                        case "CpuTempUnit":
+                            Enum.TryParse(val, true, out s.CpuTempUnit);
+                            break;
+                        case "GpuTempUnit":
+                            Enum.TryParse(val, true, out s.GpuTempUnit);
+                            break;
+                        case "ShowCpuUsage":
+                            bool scu;
+                            if (bool.TryParse(val, out scu)) s.ShowCpuUsage = scu;
+                            break;
+                        case "ShowCpuTemp":
+                            bool sct;
+                            if (bool.TryParse(val, out sct)) s.ShowCpuTemp = sct;
+                            break;
+                        case "ShowGpuUsage":
+                            bool sgu;
+                            if (bool.TryParse(val, out sgu)) s.ShowGpuUsage = sgu;
+                            break;
+                        case "ShowGpuTemp":
+                            bool sgt;
+                            if (bool.TryParse(val, out sgt)) s.ShowGpuTemp = sgt;
+                            break;
+                        case "ShowRamUsage":
+                            bool sru;
+                            if (bool.TryParse(val, out sru)) s.ShowRamUsage = sru;
+                            break;
+                        case "ShowNetDown":
+                            bool snd;
+                            if (bool.TryParse(val, out snd)) s.ShowNetDown = snd;
+                            break;
+                        case "ShowNetUp":
+                            bool snu;
+                            if (bool.TryParse(val, out snu)) s.ShowNetUp = snu;
+                            break;
                         case "RefreshMs":
                             int r;
                             if (int.TryParse(val, out r) && (r == 500 || r == 1000 || r == 2000))
@@ -135,6 +196,14 @@ namespace SysPulse
                 }
             }
             catch { /* Ignore corrupted settings; fall back to defaults */ }
+            if (s.VisibleMetricCount == 0)
+            {
+                s.ShowCpuUsage = true;
+                s.ShowGpuUsage = true;
+                s.ShowRamUsage = true;
+                s.ShowNetDown = true;
+                s.ShowNetUp = true;
+            }
             return s;
         }
 
@@ -151,6 +220,15 @@ namespace SysPulse
                 sb.AppendLine("Layout=" + Layout);
                 sb.AppendLine("Theme=" + Theme);
                 sb.AppendLine("NetUnit=" + NetUnit);
+                sb.AppendLine("CpuTempUnit=" + CpuTempUnit);
+                sb.AppendLine("GpuTempUnit=" + GpuTempUnit);
+                sb.AppendLine("ShowCpuUsage=" + ShowCpuUsage);
+                sb.AppendLine("ShowCpuTemp=" + ShowCpuTemp);
+                sb.AppendLine("ShowGpuUsage=" + ShowGpuUsage);
+                sb.AppendLine("ShowGpuTemp=" + ShowGpuTemp);
+                sb.AppendLine("ShowRamUsage=" + ShowRamUsage);
+                sb.AppendLine("ShowNetDown=" + ShowNetDown);
+                sb.AppendLine("ShowNetUp=" + ShowNetUp);
                 sb.AppendLine("RefreshMs=" + RefreshMs);
                 sb.AppendLine("HideInFullscreen=" + HideInFullscreen);
                 sb.AppendLine("ClickThrough=" + ClickThrough);
@@ -170,6 +248,8 @@ namespace SysPulse
     public sealed class MetricsSnapshot
     {
         public double CpuPercent;
+        public double CpuTempC = double.NaN;
+        public string CpuTempSource = "";
         public double RamPercent;
         public double RamUsedGb;
         public double RamTotalGb;
@@ -178,7 +258,7 @@ namespace SysPulse
         public string GpuName = "";
         public double GpuVramUsedGb;
         public double GpuVramTotalGb;
-        public int GpuTempC = -1;
+        public double GpuTempC = double.NaN;
         public double NetUpBytesPerSec;
         public double NetDownBytesPerSec;
         public string ActiveNicName = "";
@@ -256,6 +336,15 @@ namespace SysPulse
         private IntPtr _nvmlDevice = IntPtr.Zero;
         private string _gpuName = "";
 
+        // CPU temperature background polling state
+        private int _cpuTempPolling;
+        private double _cachedCpuTempC = double.NaN;
+        private string _cachedCpuTempSource = "";
+        private string _activeCpuTempBackend = null; // null = undiscovered, "none" = unavailable
+        private long _nextCpuTempPollTicks;
+        private readonly object _cpuTempLock = new object();
+        private volatile bool _disposed;
+
         private bool _hasPrevNet;
         private long _prevRx;
         private long _prevTx;
@@ -306,10 +395,277 @@ namespace SysPulse
         {
             var snap = new MetricsSnapshot();
             snap.CpuPercent = ReadCpu();
+            ReadCpuTemp(snap);
             ReadMemory(snap);
             ReadGpu(snap);
             ReadNetwork(snap);
             return snap;
+        }
+
+        public void RequestCpuTempRefreshNow()
+        {
+            Interlocked.Exchange(ref _nextCpuTempPollTicks, 0);
+            TryScheduleCpuTempPoll();
+        }
+
+        private void ReadCpuTemp(MetricsSnapshot snap)
+        {
+            lock (_cpuTempLock)
+            {
+                snap.CpuTempC = _cachedCpuTempC;
+                snap.CpuTempSource = _cachedCpuTempSource;
+            }
+            TryScheduleCpuTempPoll();
+        }
+
+        private void TryScheduleCpuTempPoll()
+        {
+            if (_disposed) return;
+            long now = Stopwatch.GetTimestamp();
+            long next = Interlocked.Read(ref _nextCpuTempPollTicks);
+            if (now < next) return;
+            if (Interlocked.CompareExchange(ref _cpuTempPolling, 1, 0) != 0) return;
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    if (_disposed) return;
+                    double tempC;
+                    string source;
+                    bool ok = QueryCpuTemperature(out tempC, out source);
+
+                    lock (_cpuTempLock)
+                    {
+                        if (ok)
+                        {
+                            _cachedCpuTempC = tempC;
+                            _cachedCpuTempSource = source;
+                        }
+                        else
+                        {
+                            _cachedCpuTempC = double.NaN;
+                            _cachedCpuTempSource = "";
+                        }
+                    }
+
+                    // Poll every 2s when a sensor is active; retry discovery every 30s if absent.
+                    double waitSec = ok ? 2.0 : 30.0;
+                    Interlocked.Exchange(ref _nextCpuTempPollTicks,
+                        Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * waitSec));
+                }
+                catch
+                {
+                    lock (_cpuTempLock)
+                    {
+                        _cachedCpuTempC = double.NaN;
+                        _cachedCpuTempSource = "";
+                    }
+                    Interlocked.Exchange(ref _nextCpuTempPollTicks,
+                        Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 30.0));
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _cpuTempPolling, 0);
+                }
+            });
+        }
+
+        private bool QueryCpuTemperature(out double tempC, out string source)
+        {
+            tempC = double.NaN;
+            source = "";
+
+            string backend = _activeCpuTempBackend;
+            if (!string.IsNullOrEmpty(backend) && backend != "none")
+            {
+                if (TryQueryCpuTempBackend(backend, out tempC, out source))
+                    return true;
+                // Active backend stopped responding (e.g. LHM closed) — rediscover
+                _activeCpuTempBackend = null;
+            }
+
+            string[] order = { "lhm", "ohm", "perf", "acpi" };
+            foreach (string candidate in order)
+            {
+                if (TryQueryCpuTempBackend(candidate, out tempC, out source))
+                {
+                    _activeCpuTempBackend = candidate;
+                    return true;
+                }
+            }
+
+            _activeCpuTempBackend = "none";
+            return false;
+        }
+
+        private static bool TryQueryCpuTempBackend(string backend, out double tempC, out string source)
+        {
+            switch (backend)
+            {
+                case "lhm":
+                    return TryQueryHardwareMonitorWmi(@"root\LibreHardwareMonitor", "LHM", out tempC, out source);
+                case "ohm":
+                    return TryQueryHardwareMonitorWmi(@"root\OpenHardwareMonitor", "OHM", out tempC, out source);
+                case "perf":
+                    return TryQueryPerfThermalZone(out tempC, out source);
+                case "acpi":
+                    return TryQueryAcpiThermalZone(out tempC, out source);
+                default:
+                    tempC = double.NaN;
+                    source = "";
+                    return false;
+            }
+        }
+
+        private static bool TryQueryHardwareMonitorWmi(string wmiNamespace, string label, out double tempC, out string source)
+        {
+            tempC = double.NaN;
+            source = "";
+            try
+            {
+                var scope = new ManagementScope(wmiNamespace);
+                scope.Connect();
+                var query = new ObjectQuery("SELECT Name, Parent, Value FROM Sensor WHERE SensorType='Temperature'");
+                using (var searcher = new ManagementObjectSearcher(scope, query))
+                using (var results = searcher.Get())
+                {
+                    int bestRank = int.MaxValue;
+                    double bestVal = double.NaN;
+                    foreach (ManagementObject obj in results)
+                    {
+                        using (obj)
+                        {
+                            string name = (obj["Name"] as string ?? "").ToLowerInvariant();
+                            string parent = (obj["Parent"] as string ?? "").ToLowerInvariant();
+                            bool isCpuParent = parent.Contains("cpu") || parent.Contains("amdcpu") || parent.Contains("intelcpu");
+                            if (!isCpuParent && !name.Contains("cpu")) continue;
+
+                            object rawVal = obj["Value"];
+                            if (rawVal == null) continue;
+                            double val = Convert.ToDouble(rawVal, CultureInfo.InvariantCulture);
+                            if (val < 5 || val > 125) continue;
+
+                            int rank = 100;
+                            if (name.Contains("tctl/tdie") || name.Contains("cpu package") || name.Contains("package"))
+                                rank = 1;
+                            else if (name.Contains("tdie") || name.Contains("tctl"))
+                                rank = 2;
+                            else if (name.Contains("core average") || name.Contains("core max"))
+                                rank = 3;
+                            else if (isCpuParent && name.Contains("core"))
+                                rank = 4;
+                            else if (isCpuParent)
+                                rank = 10;
+
+                            if (rank < bestRank)
+                            {
+                                bestRank = rank;
+                                bestVal = val;
+                            }
+                        }
+                    }
+
+                    if (!double.IsNaN(bestVal))
+                    {
+                        tempC = bestVal;
+                        source = label;
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool TryQueryPerfThermalZone(out double tempC, out string source)
+        {
+            tempC = double.NaN;
+            source = "";
+            try
+            {
+                var scope = new ManagementScope(@"root\cimv2");
+                scope.Connect();
+                var query = new ObjectQuery("SELECT HighPrecisionTemperature, Temperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation");
+                using (var searcher = new ManagementObjectSearcher(scope, query))
+                using (var results = searcher.Get())
+                {
+                    double maxValid = double.NaN;
+                    foreach (ManagementObject obj in results)
+                    {
+                        using (obj)
+                        {
+                            double candidate = double.NaN;
+                            object hp = obj["HighPrecisionTemperature"];
+                            object tp = obj["Temperature"];
+                            if (hp != null)
+                            {
+                                double k10 = Convert.ToDouble(hp, CultureInfo.InvariantCulture);
+                                if (k10 > 2000) candidate = (k10 / 10.0) - 273.15;
+                            }
+                            if (double.IsNaN(candidate) && tp != null)
+                            {
+                                double k = Convert.ToDouble(tp, CultureInfo.InvariantCulture);
+                                if (k > 200) candidate = k - 273.15;
+                            }
+                            if (!double.IsNaN(candidate) && candidate >= 5 && candidate <= 125)
+                            {
+                                if (double.IsNaN(maxValid) || candidate > maxValid)
+                                    maxValid = candidate;
+                            }
+                        }
+                    }
+                    if (!double.IsNaN(maxValid))
+                    {
+                        tempC = maxValid;
+                        source = "ThermalZone";
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool TryQueryAcpiThermalZone(out double tempC, out string source)
+        {
+            tempC = double.NaN;
+            source = "";
+            try
+            {
+                var scope = new ManagementScope(@"root\wmi");
+                scope.Connect();
+                var query = new ObjectQuery("SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature");
+                using (var searcher = new ManagementObjectSearcher(scope, query))
+                using (var results = searcher.Get())
+                {
+                    double maxValid = double.NaN;
+                    foreach (ManagementObject obj in results)
+                    {
+                        using (obj)
+                        {
+                            object raw = obj["CurrentTemperature"];
+                            if (raw == null) continue;
+                            double k10 = Convert.ToDouble(raw, CultureInfo.InvariantCulture);
+                            if (k10 <= 2000) continue;
+                            double c = (k10 / 10.0) - 273.15;
+                            if (c >= 5 && c <= 125)
+                            {
+                                if (double.IsNaN(maxValid) || c > maxValid)
+                                    maxValid = c;
+                            }
+                        }
+                    }
+                    if (!double.IsNaN(maxValid))
+                    {
+                        tempC = maxValid;
+                        source = "ACPI";
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
         }
 
         private double ReadCpu()
@@ -384,11 +740,14 @@ namespace SysPulse
 
                 uint temp;
                 if (nvmlDeviceGetTemperature(_nvmlDevice, 0, out temp) == 0)
-                    snap.GpuTempC = (int)temp;
+                    snap.GpuTempC = temp;
+                else
+                    snap.GpuTempC = double.NaN;
             }
             catch
             {
                 snap.GpuAvailable = false;
+                snap.GpuTempC = double.NaN;
             }
         }
 
@@ -497,6 +856,7 @@ namespace SysPulse
 
         public void Dispose()
         {
+            _disposed = true;
             if (_nvmlReady)
             {
                 _nvmlReady = false;
@@ -584,6 +944,7 @@ namespace SysPulse
         private Border _divider;
         private TextBlock _cpuLbl, _gpuLbl, _ramLbl;
         private TextBlock _cpuVal, _gpuVal, _ramVal;
+        private TextBlock _cpuTempVal, _gpuTempVal;
         private TextBlock _upArrow, _downArrow, _upVal, _downVal;
         private WpfRect _cpuBarTrack, _gpuBarTrack, _ramBarTrack;
         private WpfRect _cpuBarFill, _gpuBarFill, _ramBarFill;
@@ -806,6 +1167,14 @@ namespace SysPulse
 
         private void BuildUI()
         {
+            _cpuLbl = _gpuLbl = _ramLbl = null;
+            _cpuVal = _gpuVal = _ramVal = null;
+            _cpuTempVal = _gpuTempVal = null;
+            _upArrow = _downArrow = _upVal = _downVal = null;
+            _cpuBarTrack = _gpuBarTrack = _ramBarTrack = null;
+            _cpuBarFill = _gpuBarFill = _ramBarFill = null;
+            _divider = null;
+
             _contentHost = new StackPanel
             {
                 VerticalAlignment = MediaVerticalAlignment.Center,
@@ -834,9 +1203,15 @@ namespace SysPulse
             ApplyMetricsToUI(_lastSnap);
         }
 
-        private FrameworkElement CreateMetricCell(string label, out TextBlock lbl, out TextBlock val,
-            out WpfRect track, out WpfRect fill, double valWidth, double barWidth, bool compact)
+        private FrameworkElement CreateMetricCell(string label, bool showUsage, bool showTemp,
+            out TextBlock lbl, out TextBlock usageVal, out TextBlock tempVal,
+            out WpfRect track, out WpfRect fill, double valWidth, double tempWidth, bool compact)
         {
+            usageVal = null;
+            tempVal = null;
+            track = null;
+            fill = null;
+
             var outer = new StackPanel
             {
                 Orientation = MediaOrientation.Vertical,
@@ -859,218 +1234,232 @@ namespace SysPulse
                 VerticalAlignment = MediaVerticalAlignment.Center,
                 Margin = new Thickness(0, 0, compact ? 3 : 4, 0)
             };
-
-            val = new TextBlock
-            {
-                Text = "  0%",
-                FontFamily = MonoFont,
-                FontSize = compact ? 10.5 : 11.5,
-                FontWeight = FontWeights.Medium,
-                Foreground = _valueBrush,
-                Width = valWidth,
-                TextAlignment = TextAlignment.Right,
-                VerticalAlignment = MediaVerticalAlignment.Center
-            };
-
             row.Children.Add(lbl);
-            row.Children.Add(val);
+
+            if (showUsage)
+            {
+                usageVal = new TextBlock
+                {
+                    Text = "  0%",
+                    FontFamily = MonoFont,
+                    FontSize = compact ? 10.5 : 11.5,
+                    FontWeight = FontWeights.Medium,
+                    Foreground = _valueBrush,
+                    Width = valWidth,
+                    TextAlignment = TextAlignment.Right,
+                    VerticalAlignment = MediaVerticalAlignment.Center
+                };
+                row.Children.Add(usageVal);
+            }
+
+            if (showTemp)
+            {
+                tempVal = new TextBlock
+                {
+                    Text = "--°C",
+                    FontFamily = MonoFont,
+                    FontSize = compact ? 10.5 : 11.5,
+                    FontWeight = FontWeights.Medium,
+                    Foreground = _valueBrush,
+                    Width = tempWidth,
+                    TextAlignment = TextAlignment.Right,
+                    VerticalAlignment = MediaVerticalAlignment.Center,
+                    Margin = showUsage ? new Thickness(compact ? 4 : 5, 0, 0, 0) : new Thickness(0)
+                };
+                row.Children.Add(tempVal);
+            }
+
             outer.Children.Add(row);
 
-            var barGrid = new Grid
+            if (showUsage)
             {
-                Height = 2,
-                Margin = new Thickness(0, compact ? 1 : 2, 0, 0),
-                HorizontalAlignment = MediaHorizontalAlignment.Stretch,
-                Visibility = _settings.ShowUsageBars ? Visibility.Visible : Visibility.Collapsed
-            };
+                var barGrid = new Grid
+                {
+                    Height = 2,
+                    Margin = new Thickness(0, compact ? 1 : 2, 0, 0),
+                    HorizontalAlignment = MediaHorizontalAlignment.Stretch,
+                    Visibility = _settings.ShowUsageBars ? Visibility.Visible : Visibility.Collapsed
+                };
 
-            track = new WpfRect
-            {
-                RadiusX = 1,
-                RadiusY = 1,
-                Fill = _trackBrush,
-                Height = 2,
-                HorizontalAlignment = MediaHorizontalAlignment.Stretch
-            };
+                track = new WpfRect
+                {
+                    RadiusX = 1,
+                    RadiusY = 1,
+                    Fill = _trackBrush,
+                    Height = 2,
+                    HorizontalAlignment = MediaHorizontalAlignment.Stretch
+                };
 
-            fill = new WpfRect
-            {
-                RadiusX = 1,
-                RadiusY = 1,
-                Fill = _accentNormal,
-                Height = 2,
-                Width = 0,
-                HorizontalAlignment = MediaHorizontalAlignment.Left
-            };
+                fill = new WpfRect
+                {
+                    RadiusX = 1,
+                    RadiusY = 1,
+                    Fill = _accentNormal,
+                    Height = 2,
+                    Width = 0,
+                    HorizontalAlignment = MediaHorizontalAlignment.Left
+                };
 
-            barGrid.Children.Add(track);
-            barGrid.Children.Add(fill);
-            outer.Children.Add(barGrid);
+                barGrid.Children.Add(track);
+                barGrid.Children.Add(fill);
+                outer.Children.Add(barGrid);
+            }
 
             return outer;
+        }
+
+        private List<FrameworkElement> BuildSystemCells(bool compact)
+        {
+            var cells = new List<FrameworkElement>();
+            double valW = compact ? 29 : 32;
+            double tempW = compact ? 37 : 42;
+
+            if (_settings.ShowCpuUsage || _settings.ShowCpuTemp)
+            {
+                cells.Add(CreateMetricCell("CPU", _settings.ShowCpuUsage, _settings.ShowCpuTemp,
+                    out _cpuLbl, out _cpuVal, out _cpuTempVal,
+                    out _cpuBarTrack, out _cpuBarFill, valW, tempW, compact));
+            }
+            if (_settings.ShowGpuUsage || _settings.ShowGpuTemp)
+            {
+                cells.Add(CreateMetricCell("GPU", _settings.ShowGpuUsage, _settings.ShowGpuTemp,
+                    out _gpuLbl, out _gpuVal, out _gpuTempVal,
+                    out _gpuBarTrack, out _gpuBarFill, valW, tempW, compact));
+            }
+            if (_settings.ShowRamUsage)
+            {
+                TextBlock unusedTemp;
+                cells.Add(CreateMetricCell("RAM", true, false,
+                    out _ramLbl, out _ramVal, out unusedTemp,
+                    out _ramBarTrack, out _ramBarFill, valW, tempW, compact));
+            }
+
+            for (int i = 0; i < cells.Count; i++)
+            {
+                if (i < cells.Count - 1)
+                    cells[i].Margin = new Thickness(0, 0, 10, 0);
+            }
+
+            return cells;
+        }
+
+        private StackPanel BuildNetworkPanel(bool compact, double pairGap)
+        {
+            if (!_settings.ShowNetDown && !_settings.ShowNetUp) return null;
+
+            var netRow = new StackPanel
+            {
+                Orientation = MediaOrientation.Horizontal,
+                VerticalAlignment = MediaVerticalAlignment.Center,
+                HorizontalAlignment = MediaHorizontalAlignment.Center
+            };
+
+            if (_settings.ShowNetDown)
+            {
+                _downArrow = new TextBlock
+                {
+                    Text = "↓",
+                    FontFamily = LabelFont,
+                    FontSize = compact ? 10 : 11,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = _downBrush,
+                    VerticalAlignment = MediaVerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 2, 0)
+                };
+                _downVal = new TextBlock
+                {
+                    Text = "0 KB/s",
+                    FontFamily = MonoFont,
+                    FontSize = compact ? 10 : 11,
+                    Foreground = _valueBrush,
+                    Width = compact ? 54 : 58,
+                    TextAlignment = TextAlignment.Right,
+                    VerticalAlignment = MediaVerticalAlignment.Center,
+                    Margin = _settings.ShowNetUp ? new Thickness(0, 0, pairGap, 0) : new Thickness(0)
+                };
+                netRow.Children.Add(_downArrow);
+                netRow.Children.Add(_downVal);
+            }
+
+            if (_settings.ShowNetUp)
+            {
+                _upArrow = new TextBlock
+                {
+                    Text = "↑",
+                    FontFamily = LabelFont,
+                    FontSize = compact ? 10 : 11,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = _upBrush,
+                    VerticalAlignment = MediaVerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 2, 0)
+                };
+                _upVal = new TextBlock
+                {
+                    Text = "0 KB/s",
+                    FontFamily = MonoFont,
+                    FontSize = compact ? 10 : 11,
+                    Foreground = _valueBrush,
+                    Width = compact ? 54 : 58,
+                    TextAlignment = TextAlignment.Right,
+                    VerticalAlignment = MediaVerticalAlignment.Center
+                };
+                netRow.Children.Add(_upArrow);
+                netRow.Children.Add(_upVal);
+            }
+
+            return netRow;
         }
 
         private void BuildSingleLineLayout()
         {
             _contentHost.Orientation = MediaOrientation.Horizontal;
 
-            var cpuCell = CreateMetricCell("CPU", out _cpuLbl, out _cpuVal, out _cpuBarTrack, out _cpuBarFill, 32, 56, false);
-            var gpuCell = CreateMetricCell("GPU", out _gpuLbl, out _gpuVal, out _gpuBarTrack, out _gpuBarFill, 32, 56, false);
-            var ramCell = CreateMetricCell("RAM", out _ramLbl, out _ramVal, out _ramBarTrack, out _ramBarFill, 32, 56, false);
+            var sysCells = BuildSystemCells(false);
+            var netPanel = BuildNetworkPanel(false, 10);
 
-            cpuCell.Margin = new Thickness(0, 0, 10, 0);
-            gpuCell.Margin = new Thickness(0, 0, 10, 0);
-            ramCell.Margin = new Thickness(0, 0, 10, 0);
+            foreach (var cell in sysCells)
+                _contentHost.Children.Add(cell);
 
-            _divider = new Border
+            if (sysCells.Count > 0 && netPanel != null)
             {
-                Width = 1,
-                Height = 16,
-                Background = _dividerBrush,
-                VerticalAlignment = MediaVerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 10, 0)
-            };
+                sysCells[sysCells.Count - 1].Margin = new Thickness(0, 0, 10, 0);
+                _divider = new Border
+                {
+                    Width = 1,
+                    Height = 16,
+                    Background = _dividerBrush,
+                    VerticalAlignment = MediaVerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 10, 0)
+                };
+                _contentHost.Children.Add(_divider);
+            }
 
-            var netRow = new StackPanel
-            {
-                Orientation = MediaOrientation.Horizontal,
-                VerticalAlignment = MediaVerticalAlignment.Center
-            };
-
-            _downArrow = new TextBlock
-            {
-                Text = "↓",
-                FontFamily = LabelFont,
-                FontSize = 11,
-                FontWeight = FontWeights.Bold,
-                Foreground = _downBrush,
-                VerticalAlignment = MediaVerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 2, 0)
-            };
-            _downVal = new TextBlock
-            {
-                Text = "0 KB/s",
-                FontFamily = MonoFont,
-                FontSize = 11,
-                Foreground = _valueBrush,
-                Width = 58,
-                TextAlignment = TextAlignment.Right,
-                VerticalAlignment = MediaVerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 10, 0)
-            };
-
-            _upArrow = new TextBlock
-            {
-                Text = "↑",
-                FontFamily = LabelFont,
-                FontSize = 11,
-                FontWeight = FontWeights.Bold,
-                Foreground = _upBrush,
-                VerticalAlignment = MediaVerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 2, 0)
-            };
-            _upVal = new TextBlock
-            {
-                Text = "0 KB/s",
-                FontFamily = MonoFont,
-                FontSize = 11,
-                Foreground = _valueBrush,
-                Width = 58,
-                TextAlignment = TextAlignment.Right,
-                VerticalAlignment = MediaVerticalAlignment.Center
-            };
-
-            netRow.Children.Add(_downArrow);
-            netRow.Children.Add(_downVal);
-            netRow.Children.Add(_upArrow);
-            netRow.Children.Add(_upVal);
-
-            _contentHost.Children.Add(cpuCell);
-            _contentHost.Children.Add(gpuCell);
-            _contentHost.Children.Add(ramCell);
-            _contentHost.Children.Add(_divider);
-            _contentHost.Children.Add(netRow);
+            if (netPanel != null)
+                _contentHost.Children.Add(netPanel);
         }
 
         private void BuildTwoRowLayout()
         {
             _contentHost.Orientation = MediaOrientation.Vertical;
 
-            var topRow = new StackPanel
+            var sysCells = BuildSystemCells(true);
+            var netPanel = BuildNetworkPanel(true, 14);
+
+            if (sysCells.Count > 0)
             {
-                Orientation = MediaOrientation.Horizontal,
-                HorizontalAlignment = MediaHorizontalAlignment.Center,
-                Margin = new Thickness(0, 0, 0, 3)
-            };
+                var topRow = new StackPanel
+                {
+                    Orientation = MediaOrientation.Horizontal,
+                    HorizontalAlignment = MediaHorizontalAlignment.Center,
+                    Margin = netPanel != null ? new Thickness(0, 0, 0, 3) : new Thickness(0)
+                };
+                foreach (var cell in sysCells)
+                    topRow.Children.Add(cell);
+                _contentHost.Children.Add(topRow);
+            }
 
-            var cpuCell = CreateMetricCell("CPU", out _cpuLbl, out _cpuVal, out _cpuBarTrack, out _cpuBarFill, 29, 0, true);
-            var gpuCell = CreateMetricCell("GPU", out _gpuLbl, out _gpuVal, out _gpuBarTrack, out _gpuBarFill, 29, 0, true);
-            var ramCell = CreateMetricCell("RAM", out _ramLbl, out _ramVal, out _ramBarTrack, out _ramBarFill, 29, 0, true);
-
-            cpuCell.Margin = new Thickness(0, 0, 10, 0);
-            gpuCell.Margin = new Thickness(0, 0, 10, 0);
-
-            topRow.Children.Add(cpuCell);
-            topRow.Children.Add(gpuCell);
-            topRow.Children.Add(ramCell);
-
-            var bottomRow = new StackPanel
-            {
-                Orientation = MediaOrientation.Horizontal,
-                HorizontalAlignment = MediaHorizontalAlignment.Center
-            };
-
-            _downArrow = new TextBlock
-            {
-                Text = "↓",
-                FontFamily = LabelFont,
-                FontSize = 10,
-                FontWeight = FontWeights.Bold,
-                Foreground = _downBrush,
-                VerticalAlignment = MediaVerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 2, 0)
-            };
-            _downVal = new TextBlock
-            {
-                Text = "0 KB/s",
-                FontFamily = MonoFont,
-                FontSize = 10,
-                Foreground = _valueBrush,
-                Width = 54,
-                TextAlignment = TextAlignment.Right,
-                VerticalAlignment = MediaVerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 14, 0)
-            };
-
-            _upArrow = new TextBlock
-            {
-                Text = "↑",
-                FontFamily = LabelFont,
-                FontSize = 10,
-                FontWeight = FontWeights.Bold,
-                Foreground = _upBrush,
-                VerticalAlignment = MediaVerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 2, 0)
-            };
-            _upVal = new TextBlock
-            {
-                Text = "0 KB/s",
-                FontFamily = MonoFont,
-                FontSize = 10,
-                Foreground = _valueBrush,
-                Width = 54,
-                TextAlignment = TextAlignment.Right,
-                VerticalAlignment = MediaVerticalAlignment.Center
-            };
-
-            bottomRow.Children.Add(_downArrow);
-            bottomRow.Children.Add(_downVal);
-            bottomRow.Children.Add(_upArrow);
-            bottomRow.Children.Add(_upVal);
-
-            _divider = null;
-            _contentHost.Children.Add(topRow);
-            _contentHost.Children.Add(bottomRow);
+            if (netPanel != null)
+                _contentHost.Children.Add(netPanel);
         }
 
         private void RebuildVisuals()
@@ -1145,24 +1534,49 @@ namespace SysPulse
 
         private void ApplyMetricsToUI(MetricsSnapshot s)
         {
-            if (_cpuVal == null) return;
-
-            _cpuVal.Text = string.Format("{0,3:0}%", s.CpuPercent);
-            _ramVal.Text = string.Format("{0,3:0}%", s.RamPercent);
-            _gpuVal.Text = s.GpuAvailable ? string.Format("{0,3:0}%", s.GpuPercent) : " --%";
-
-            SetBar(_cpuBarTrack, _cpuBarFill, s.CpuPercent);
-            SetBar(_ramBarTrack, _ramBarFill, s.RamPercent);
-            SetBar(_gpuBarTrack, _gpuBarFill, s.GpuAvailable ? s.GpuPercent : 0);
-
-            _downVal.Text = FormatRate(s.NetDownBytesPerSec);
-            _upVal.Text = FormatRate(s.NetUpBytesPerSec);
+            if (_cpuVal != null)
+            {
+                _cpuVal.Text = string.Format("{0,3:0}%", s.CpuPercent);
+                SetBar(_cpuBarTrack, _cpuBarFill, s.CpuPercent);
+            }
+            if (_cpuTempVal != null)
+            {
+                _cpuTempVal.Text = FormatTemp(s.CpuTempC, _settings.CpuTempUnit);
+                _cpuTempVal.Foreground = GetTempBrush(s.CpuTempC);
+            }
+            if (_ramVal != null)
+            {
+                _ramVal.Text = string.Format("{0,3:0}%", s.RamPercent);
+                SetBar(_ramBarTrack, _ramBarFill, s.RamPercent);
+            }
+            if (_gpuVal != null)
+            {
+                _gpuVal.Text = s.GpuAvailable ? string.Format("{0,3:0}%", s.GpuPercent) : " --%";
+                SetBar(_gpuBarTrack, _gpuBarFill, s.GpuAvailable ? s.GpuPercent : 0);
+            }
+            if (_gpuTempVal != null)
+            {
+                _gpuTempVal.Text = s.GpuAvailable
+                    ? FormatTemp(s.GpuTempC, _settings.GpuTempUnit)
+                    : FormatTemp(double.NaN, _settings.GpuTempUnit);
+                _gpuTempVal.Foreground = s.GpuAvailable ? GetTempBrush(s.GpuTempC) : _valueBrush;
+            }
+            if (_downVal != null)
+                _downVal.Text = FormatRate(s.NetDownBytesPerSec);
+            if (_upVal != null)
+                _upVal.Text = FormatRate(s.NetUpBytesPerSec);
 
             // Rich hover tooltip
-            _ttCpuLine.Text = string.Format("CPU   {0,5:0.0}%", s.CpuPercent);
+            string cpuTempPart = !double.IsNaN(s.CpuTempC)
+                ? "  " + FormatTemp(s.CpuTempC, _settings.CpuTempUnit)
+                : "  N/A (no sensor)";
+            _ttCpuLine.Text = string.Format("CPU   {0,5:0.0}%{1}", s.CpuPercent, cpuTempPart);
+
             if (s.GpuAvailable)
             {
-                string tempPart = s.GpuTempC >= 0 ? string.Format("  {0}°C", s.GpuTempC) : "";
+                string tempPart = !double.IsNaN(s.GpuTempC)
+                    ? "  " + FormatTemp(s.GpuTempC, _settings.GpuTempUnit)
+                    : "";
                 string vramPart = s.GpuVramTotalGb > 0
                     ? string.Format("  {0:0.0}/{1:0.0} GB", s.GpuVramUsedGb, s.GpuVramTotalGb)
                     : "";
@@ -1177,19 +1591,47 @@ namespace SysPulse
                 s.RamPercent, s.RamUsedGb, s.RamTotalGb);
             _ttNetLine.Text = string.Format("NET   ↓ {0}   ↑ {1}",
                 FormatRate(s.NetDownBytesPerSec), FormatRate(s.NetUpBytesPerSec));
-            _ttNicLine.Text = string.IsNullOrEmpty(s.ActiveNicName)
+
+            string adapterText = string.IsNullOrEmpty(s.ActiveNicName)
                 ? "Adapter: (detecting...)"
-                : "Adapter: " + s.ActiveNicName + (string.IsNullOrEmpty(s.GpuName) ? "" : "  |  " + s.GpuName);
+                : "Adapter: " + s.ActiveNicName;
+            if (!string.IsNullOrEmpty(s.GpuName))
+                adapterText += "  |  " + s.GpuName;
+            if (!string.IsNullOrEmpty(s.CpuTempSource))
+                adapterText += "  |  CPU: " + s.CpuTempSource;
+            _ttNicLine.Text = adapterText;
 
             // Keep tray tooltip updated (WinForms limit is 63 chars)
-            string trayTxt = string.Format("CPU {0:0}%  GPU {1}  RAM {2:0}%\n↓{3}  ↑{4}",
+            string trayTxt = string.Format("CPU {0:0}%{1} GPU {2}{3}\n↓{4} ↑{5}",
                 s.CpuPercent,
+                !double.IsNaN(s.CpuTempC) ? " " + FormatTemp(s.CpuTempC, _settings.CpuTempUnit) : "",
                 s.GpuAvailable ? string.Format("{0:0}%", s.GpuPercent) : "--",
-                s.RamPercent,
+                (s.GpuAvailable && !double.IsNaN(s.GpuTempC)) ? " " + FormatTemp(s.GpuTempC, _settings.GpuTempUnit) : "",
                 FormatRate(s.NetDownBytesPerSec),
                 FormatRate(s.NetUpBytesPerSec));
             if (trayTxt.Length > 63) trayTxt = trayTxt.Substring(0, 63);
             if (_trayIcon != null) _trayIcon.Text = trayTxt;
+        }
+
+        private static double ConvertTemp(double tempC, TempUnitMode unit)
+        {
+            return unit == TempUnitMode.Fahrenheit ? (tempC * 9.0 / 5.0 + 32.0) : tempC;
+        }
+
+        private static string FormatTemp(double tempC, TempUnitMode unit)
+        {
+            string suffix = unit == TempUnitMode.Fahrenheit ? "°F" : "°C";
+            if (double.IsNaN(tempC) || tempC < -50 || tempC > 200)
+                return "--" + suffix;
+            return string.Format("{0:0}{1}", Math.Round(ConvertTemp(tempC, unit)), suffix);
+        }
+
+        private SolidColorBrush GetTempBrush(double tempC)
+        {
+            if (double.IsNaN(tempC)) return _valueBrush;
+            if (tempC >= 90) return _accentHigh;
+            if (tempC >= 75) return _accentWarn;
+            return _valueBrush;
         }
 
         private void SetBar(WpfRect track, WpfRect fill, double pct)
@@ -1560,6 +2002,72 @@ namespace SysPulse
             }
             menu.Items.Add(themeMenu);
 
+            // Show Metrics submenu (keep open while toggling multiple items)
+            var metricsMenu = new WinForms.ToolStripMenuItem("Show Metrics");
+            var metricItems = new List<Tuple<WinForms.ToolStripMenuItem, Func<bool>>>();
+            Action syncMetricItems = () =>
+            {
+                int count = _settings.VisibleMetricCount;
+                foreach (var pair in metricItems)
+                {
+                    bool isChecked = pair.Item2();
+                    pair.Item1.Checked = isChecked;
+                    // Prevent hiding the last remaining metric
+                    pair.Item1.Enabled = !isChecked || count > 1;
+                }
+            };
+            Func<string, Func<bool>, Action<bool>, bool, WinForms.ToolStripMenuItem> makeMetricItem =
+                (text, getter, setter, refreshCpuTemp) =>
+                {
+                    var item = new WinForms.ToolStripMenuItem(text) { Checked = getter() };
+                    item.Click += (s, e) =>
+                    {
+                        bool next = !getter();
+                        if (!next && _settings.VisibleMetricCount <= 1) return;
+                        setter(next);
+                        _settings.Save();
+                        if (refreshCpuTemp && next)
+                            _monitor.RequestCpuTempRefreshNow();
+                        RebuildVisuals();
+                        syncMetricItems();
+                    };
+                    metricItems.Add(Tuple.Create(item, getter));
+                    return item;
+                };
+
+            metricsMenu.DropDownItems.Add(makeMetricItem("CPU Usage", () => _settings.ShowCpuUsage, v => _settings.ShowCpuUsage = v, false));
+            metricsMenu.DropDownItems.Add(makeMetricItem("CPU Temperature", () => _settings.ShowCpuTemp, v => _settings.ShowCpuTemp = v, true));
+            metricsMenu.DropDownItems.Add(makeMetricItem("GPU Usage", () => _settings.ShowGpuUsage, v => _settings.ShowGpuUsage = v, false));
+            metricsMenu.DropDownItems.Add(makeMetricItem("GPU Temperature", () => _settings.ShowGpuTemp, v => _settings.ShowGpuTemp = v, false));
+            metricsMenu.DropDownItems.Add(makeMetricItem("RAM Usage", () => _settings.ShowRamUsage, v => _settings.ShowRamUsage = v, false));
+            metricsMenu.DropDownItems.Add(new WinForms.ToolStripSeparator());
+            metricsMenu.DropDownItems.Add(makeMetricItem("Download Speed", () => _settings.ShowNetDown, v => _settings.ShowNetDown = v, false));
+            metricsMenu.DropDownItems.Add(makeMetricItem("Upload Speed", () => _settings.ShowNetUp, v => _settings.ShowNetUp = v, false));
+            metricsMenu.DropDownItems.Add(new WinForms.ToolStripSeparator());
+            var showAllItem = new WinForms.ToolStripMenuItem("Show All");
+            showAllItem.Click += (s, e) =>
+            {
+                _settings.ShowCpuUsage = true;
+                _settings.ShowCpuTemp = true;
+                _settings.ShowGpuUsage = true;
+                _settings.ShowGpuTemp = true;
+                _settings.ShowRamUsage = true;
+                _settings.ShowNetDown = true;
+                _settings.ShowNetUp = true;
+                _settings.Save();
+                _monitor.RequestCpuTempRefreshNow();
+                RebuildVisuals();
+                syncMetricItems();
+            };
+            metricsMenu.DropDownItems.Add(showAllItem);
+            metricsMenu.DropDown.Closing += (s, e) =>
+            {
+                if (e.CloseReason == WinForms.ToolStripDropDownCloseReason.ItemClicked)
+                    e.Cancel = true;
+            };
+            syncMetricItems();
+            menu.Items.Add(metricsMenu);
+
             // Network unit submenu
             var netMenu = new WinForms.ToolStripMenuItem("Network Units");
             var uBytes = new WinForms.ToolStripMenuItem("Bytes (KB/s, MB/s)") { Checked = _settings.NetUnit == NetUnitMode.Bytes };
@@ -1569,6 +2077,28 @@ namespace SysPulse
             netMenu.DropDownItems.Add(uBytes);
             netMenu.DropDownItems.Add(uBits);
             menu.Items.Add(netMenu);
+
+            // Temperature units submenu (independent per sensor)
+            var tempMenu = new WinForms.ToolStripMenuItem("Temperature Units");
+            var cpuTempMenu = new WinForms.ToolStripMenuItem("CPU Temperature");
+            var cpuC = new WinForms.ToolStripMenuItem("Celsius (°C)") { Checked = _settings.CpuTempUnit == TempUnitMode.Celsius };
+            cpuC.Click += (s, e) => { _settings.CpuTempUnit = TempUnitMode.Celsius; _settings.Save(); ApplyMetricsToUI(_lastSnap); };
+            var cpuF = new WinForms.ToolStripMenuItem("Fahrenheit (°F)") { Checked = _settings.CpuTempUnit == TempUnitMode.Fahrenheit };
+            cpuF.Click += (s, e) => { _settings.CpuTempUnit = TempUnitMode.Fahrenheit; _settings.Save(); ApplyMetricsToUI(_lastSnap); };
+            cpuTempMenu.DropDownItems.Add(cpuC);
+            cpuTempMenu.DropDownItems.Add(cpuF);
+
+            var gpuTempMenu = new WinForms.ToolStripMenuItem("GPU Temperature");
+            var gpuC = new WinForms.ToolStripMenuItem("Celsius (°C)") { Checked = _settings.GpuTempUnit == TempUnitMode.Celsius };
+            gpuC.Click += (s, e) => { _settings.GpuTempUnit = TempUnitMode.Celsius; _settings.Save(); ApplyMetricsToUI(_lastSnap); };
+            var gpuF = new WinForms.ToolStripMenuItem("Fahrenheit (°F)") { Checked = _settings.GpuTempUnit == TempUnitMode.Fahrenheit };
+            gpuF.Click += (s, e) => { _settings.GpuTempUnit = TempUnitMode.Fahrenheit; _settings.Save(); ApplyMetricsToUI(_lastSnap); };
+            gpuTempMenu.DropDownItems.Add(gpuC);
+            gpuTempMenu.DropDownItems.Add(gpuF);
+
+            tempMenu.DropDownItems.Add(cpuTempMenu);
+            tempMenu.DropDownItems.Add(gpuTempMenu);
+            menu.Items.Add(tempMenu);
 
             // Refresh rate submenu
             var rateMenu = new WinForms.ToolStripMenuItem("Refresh Rate");

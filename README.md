@@ -3,8 +3,8 @@
 A lightweight, minimalist Windows 11 system metrics overlay written in native C# (WPF + Win32) with **zero third-party installs** and **no `explorer.exe` injection**.
 
 Displays real-time:
-- **CPU** usage (`GetSystemTimes`)
-- **GPU** usage + VRAM & temperature in hover tooltip (direct **NVML** `nvml.dll` — no `nvidia-smi` subprocess overhead)
+- **CPU** usage (`GetSystemTimes`) + optional **temperature** (°C / °F)
+- **GPU** usage + VRAM & **temperature** (°C / °F) via direct **NVML** `nvml.dll` (no `nvidia-smi` subprocess overhead)
 - **RAM** usage + used/total GB in hover tooltip (`GlobalMemoryStatusEx`)
 - **Internet Download & Upload** speed (active physical adapters, IPv4 + IPv6)
 
@@ -14,6 +14,8 @@ On PCs with **Windows 11 Smart App Control** enabled, unsigned locally compiled 
 *(If you later want a standalone `.exe` on a machine with Smart App Control off or code-signing configured, `.\build.ps1` compiles `src\SysPulse.cs` to `dist\SysPulse.exe`.)*
 
 ## Features
+- **Custom metric visibility (`Show Metrics`):** toggle CPU Usage, CPU Temperature, GPU Usage, GPU Temperature, RAM Usage, Download Speed, and Upload Speed independently (for example, show only GPU usage + download/upload speeds)
+- **Independent temperature units (`Temperature Units`):** choose °C or °F separately for CPU and GPU temperatures (with subtle warm/hot color thresholds at 75°C / 90°C)
 - **Docked to Taskbar** by default (sits cleanly left of the Windows 11 system tray) or switchable to **Floating** mode (drag anywhere across monitors)
 - **Two layouts:** `Single-Line` pill or `Two-Row Compact` stack
 - **Auto Dark/Light theme** matching Windows 11 (`SystemUsesLightTheme`), with manual Light/Dark override
@@ -24,6 +26,8 @@ On PCs with **Windows 11 Smart App Control** enabled, unsigned locally compiled 
 - **Double-click** widget or tray icon to open Task Manager
 - **Shift + Drag** horizontally in Taskbar mode to fine-tune placement
 - Settings stored in `%APPDATA%\SysPulse\settings.ini`
+
+> **CPU Temperature Note:** Windows does not provide a built-in unprivileged CPU die temperature API on all desktop motherboards (e.g., many AMD Ryzen / Intel desktop systems). SysPulse reads CPU temperature automatically in priority order from **LibreHardwareMonitor WMI** (`root\LibreHardwareMonitor`), **OpenHardwareMonitor WMI** (`root\OpenHardwareMonitor`), Windows **`ThermalZoneInformation`**, and **`MSAcpi_ThermalZoneTemperature`**. If none of those expose a sensor on your PC, CPU temperature shows `--°C` / `--°F`. Running LibreHardwareMonitor (with its WMI provider active) enables live CPU die/package readings automatically without restarting SysPulse.
 
 ## Run
 Run `.\create-shortcut.ps1` once to generate a double-clickable **`SysPulse.lnk`** (launches silently with no PowerShell window), or run directly:
