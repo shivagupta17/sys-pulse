@@ -43,21 +43,30 @@ namespace SysPulse
     public enum ThemeMode { Auto, Light, Dark }
     public enum NetUnitMode { Bytes, Bits }
     public enum TempUnitMode { Celsius, Fahrenheit }
+    public enum OpacityPreset { Subtle, Balanced, Solid }
+    public enum ScalePreset { Compact, Default, Large }
 
     public sealed class AppSettings
     {
+        public static readonly string[] DefaultMetricOrderTokens = new[] { "CPU", "GPU", "RAM", "FPS", "DISK", "NET" };
+
         public DisplayMode Mode = DisplayMode.Taskbar;
         public LayoutMode Layout = LayoutMode.SingleLine;
         public ThemeMode Theme = ThemeMode.Auto;
+        public OpacityPreset Opacity = OpacityPreset.Balanced;
+        public ScalePreset Scale = ScalePreset.Default;
         public NetUnitMode NetUnit = NetUnitMode.Bytes;
         public TempUnitMode CpuTempUnit = TempUnitMode.Celsius;
         public TempUnitMode GpuTempUnit = TempUnitMode.Celsius;
+        public string MetricOrder = "CPU,GPU,RAM,FPS,DISK,NET";
         public bool ShowCpuUsage = true;
         public bool ShowCpuTemp = false;
         public bool ShowGpuUsage = true;
         public bool ShowGpuTemp = false;
         public bool ShowRamUsage = true;
         public bool ShowFps = false;
+        public bool ShowDiskRead = false;
+        public bool ShowDiskWrite = false;
         public bool ShowNetDown = true;
         public bool ShowNetUp = true;
         public int RefreshMs = 1000;
@@ -65,7 +74,10 @@ namespace SysPulse
         public bool ClickThrough = false;
         public bool ShowUsageBars = true;
         public string TargetScreen = "Primary";
+        public string TargetScreenId = "";
+        public string TargetScreenBounds = "";
         public int TaskbarOffsetX = 10;
+        public Dictionary<string, int> TaskbarOffsets = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         public double FloatX = double.NaN;
         public double FloatY = double.NaN;
 
@@ -80,6 +92,8 @@ namespace SysPulse
                 if (ShowGpuTemp) n++;
                 if (ShowRamUsage) n++;
                 if (ShowFps) n++;
+                if (ShowDiskRead) n++;
+                if (ShowDiskWrite) n++;
                 if (ShowNetDown) n++;
                 if (ShowNetUp) n++;
                 return n;
@@ -127,6 +141,15 @@ namespace SysPulse
                         case "Theme":
                             Enum.TryParse(val, true, out s.Theme);
                             break;
+                        case "Opacity":
+                            Enum.TryParse(val, true, out s.Opacity);
+                            break;
+                        case "Scale":
+                            Enum.TryParse(val, true, out s.Scale);
+                            break;
+                        case "MetricOrder":
+                            if (!string.IsNullOrEmpty(val)) s.MetricOrder = val;
+                            break;
                         case "NetUnit":
                             Enum.TryParse(val, true, out s.NetUnit);
                             break;
@@ -160,6 +183,14 @@ namespace SysPulse
                             bool sfp;
                             if (bool.TryParse(val, out sfp)) s.ShowFps = sfp;
                             break;
+                        case "ShowDiskRead":
+                            bool sdr;
+                            if (bool.TryParse(val, out sdr)) s.ShowDiskRead = sdr;
+                            break;
+                        case "ShowDiskWrite":
+                            bool sdw;
+                            if (bool.TryParse(val, out sdw)) s.ShowDiskWrite = sdw;
+                            break;
                         case "ShowNetDown":
                             bool snd;
                             if (bool.TryParse(val, out snd)) s.ShowNetDown = snd;
@@ -188,9 +219,29 @@ namespace SysPulse
                         case "TargetScreen":
                             if (!string.IsNullOrEmpty(val)) s.TargetScreen = val;
                             break;
+                        case "TargetScreenId":
+                            s.TargetScreenId = val;
+                            break;
+                        case "TargetScreenBounds":
+                            s.TargetScreenBounds = val;
+                            break;
                         case "TaskbarOffsetX":
                             int ox;
                             if (int.TryParse(val, out ox)) s.TaskbarOffsetX = Math.Max(0, Math.Min(4000, ox));
+                            break;
+                        case "TaskbarOffsets":
+                            if (!string.IsNullOrEmpty(val))
+                            {
+                                foreach (string entry in val.Split('|'))
+                                {
+                                    int sep = entry.LastIndexOf('=');
+                                    if (sep <= 0) continue;
+                                    string ok = entry.Substring(0, sep).Trim();
+                                    int ov;
+                                    if (ok.Length > 0 && int.TryParse(entry.Substring(sep + 1).Trim(), out ov))
+                                        s.TaskbarOffsets[ok] = Math.Max(0, Math.Min(4000, ov));
+                                }
+                            }
                             break;
                         case "FloatX":
                             double fx;
@@ -229,15 +280,20 @@ namespace SysPulse
                 sb.AppendLine("Mode=" + Mode);
                 sb.AppendLine("Layout=" + Layout);
                 sb.AppendLine("Theme=" + Theme);
+                sb.AppendLine("Opacity=" + Opacity);
+                sb.AppendLine("Scale=" + Scale);
                 sb.AppendLine("NetUnit=" + NetUnit);
                 sb.AppendLine("CpuTempUnit=" + CpuTempUnit);
                 sb.AppendLine("GpuTempUnit=" + GpuTempUnit);
+                sb.AppendLine("MetricOrder=" + string.Join(",", GetNormalizedMetricOrder()));
                 sb.AppendLine("ShowCpuUsage=" + ShowCpuUsage);
                 sb.AppendLine("ShowCpuTemp=" + ShowCpuTemp);
                 sb.AppendLine("ShowGpuUsage=" + ShowGpuUsage);
                 sb.AppendLine("ShowGpuTemp=" + ShowGpuTemp);
                 sb.AppendLine("ShowRamUsage=" + ShowRamUsage);
                 sb.AppendLine("ShowFps=" + ShowFps);
+                sb.AppendLine("ShowDiskRead=" + ShowDiskRead);
+                sb.AppendLine("ShowDiskWrite=" + ShowDiskWrite);
                 sb.AppendLine("ShowNetDown=" + ShowNetDown);
                 sb.AppendLine("ShowNetUp=" + ShowNetUp);
                 sb.AppendLine("RefreshMs=" + RefreshMs);
@@ -245,7 +301,18 @@ namespace SysPulse
                 sb.AppendLine("ClickThrough=" + ClickThrough);
                 sb.AppendLine("ShowUsageBars=" + ShowUsageBars);
                 sb.AppendLine("TargetScreen=" + (string.IsNullOrEmpty(TargetScreen) ? "Primary" : TargetScreen));
+                if (!string.IsNullOrEmpty(TargetScreenId))
+                    sb.AppendLine("TargetScreenId=" + TargetScreenId);
+                if (!string.IsNullOrEmpty(TargetScreenBounds))
+                    sb.AppendLine("TargetScreenBounds=" + TargetScreenBounds);
                 sb.AppendLine("TaskbarOffsetX=" + TaskbarOffsetX);
+                if (TaskbarOffsets.Count > 0)
+                {
+                    var parts = new List<string>();
+                    foreach (var kv in TaskbarOffsets)
+                        parts.Add(kv.Key + "=" + kv.Value.ToString(CultureInfo.InvariantCulture));
+                    sb.AppendLine("TaskbarOffsets=" + string.Join("|", parts.ToArray()));
+                }
                 if (!double.IsNaN(FloatX))
                     sb.AppendLine("FloatX=" + FloatX.ToString("F0", CultureInfo.InvariantCulture));
                 if (!double.IsNaN(FloatY))
@@ -254,6 +321,109 @@ namespace SysPulse
                 File.WriteAllText(SettingsPath, sb.ToString(), Encoding.UTF8);
             }
             catch { /* Ignore write errors */ }
+        }
+
+        public string[] GetNormalizedMetricOrder()
+        {
+            var result = new List<string>();
+            var valid = new HashSet<string>(DefaultMetricOrderTokens, StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrEmpty(MetricOrder))
+            {
+                foreach (string raw in MetricOrder.Split(','))
+                {
+                    string tok = raw.Trim().ToUpperInvariant();
+                    if (valid.Contains(tok) && !result.Contains(tok))
+                        result.Add(tok);
+                }
+            }
+            foreach (string def in DefaultMetricOrderTokens)
+            {
+                if (!result.Contains(def)) result.Add(def);
+            }
+            return result.ToArray();
+        }
+
+        public int GetTaskbarOffset(string screenKey)
+        {
+            if (!string.IsNullOrEmpty(screenKey))
+            {
+                int v;
+                if (TaskbarOffsets.TryGetValue(screenKey, out v))
+                    return Math.Max(0, Math.Min(4000, v));
+            }
+            return Math.Max(0, Math.Min(4000, TaskbarOffsetX));
+        }
+
+        public void SetTaskbarOffset(string screenKey, int offset)
+        {
+            int clamped = Math.Max(0, Math.Min(4000, offset));
+            TaskbarOffsetX = clamped;
+            if (!string.IsNullOrEmpty(screenKey))
+                TaskbarOffsets[screenKey] = clamped;
+        }
+
+        public void ResetToDefaults()
+        {
+            var d = new AppSettings();
+            Mode = d.Mode;
+            Layout = d.Layout;
+            Theme = d.Theme;
+            Opacity = d.Opacity;
+            Scale = d.Scale;
+            NetUnit = d.NetUnit;
+            CpuTempUnit = d.CpuTempUnit;
+            GpuTempUnit = d.GpuTempUnit;
+            MetricOrder = d.MetricOrder;
+            ShowCpuUsage = d.ShowCpuUsage;
+            ShowCpuTemp = d.ShowCpuTemp;
+            ShowGpuUsage = d.ShowGpuUsage;
+            ShowGpuTemp = d.ShowGpuTemp;
+            ShowRamUsage = d.ShowRamUsage;
+            ShowFps = d.ShowFps;
+            ShowDiskRead = d.ShowDiskRead;
+            ShowDiskWrite = d.ShowDiskWrite;
+            ShowNetDown = d.ShowNetDown;
+            ShowNetUp = d.ShowNetUp;
+            RefreshMs = d.RefreshMs;
+            HideInFullscreen = d.HideInFullscreen;
+            ClickThrough = d.ClickThrough;
+            ShowUsageBars = d.ShowUsageBars;
+            TargetScreen = d.TargetScreen;
+            TargetScreenId = d.TargetScreenId;
+            TargetScreenBounds = d.TargetScreenBounds;
+            TaskbarOffsetX = d.TaskbarOffsetX;
+            TaskbarOffsets.Clear();
+            FloatX = d.FloatX;
+            FloatY = d.FloatY;
+        }
+    }
+
+    internal static class AppLogger
+    {
+        public static string LogPath
+        {
+            get { return System.IO.Path.Combine(AppSettings.SettingsDir, "error.log"); }
+        }
+
+        public static void Log(string context, Exception ex)
+        {
+            try
+            {
+                if (!Directory.Exists(AppSettings.SettingsDir))
+                    Directory.CreateDirectory(AppSettings.SettingsDir);
+
+                if (File.Exists(LogPath))
+                {
+                    var fi = new FileInfo(LogPath);
+                    if (fi.Length > 262144)
+                        File.WriteAllText(LogPath, "", Encoding.UTF8);
+                }
+
+                string msg = string.Format("[{0:yyyy-MM-dd HH:mm:ss}] {1}: {2}\r\n\r\n",
+                    DateTime.Now, context, ex != null ? ex.ToString() : "(null)");
+                File.AppendAllText(LogPath, msg, Encoding.UTF8);
+            }
+            catch { }
         }
     }
 
@@ -274,6 +444,9 @@ namespace SysPulse
         public double Fps = double.NaN;
         public string FpsSource = "";
         public string FpsStatus = "";
+        public bool DiskAvailable;
+        public double DiskReadBytesPerSec;
+        public double DiskWriteBytesPerSec;
         public double NetUpBytesPerSec;
         public double NetDownBytesPerSec;
         public string ActiveNicName = "";
@@ -360,7 +533,38 @@ namespace SysPulse
         private readonly object _cpuTempLock = new object();
         private volatile bool _disposed;
 
+        // --- PDH PhysicalDisk Read/Write ---
+        private const uint PDH_FMT_DOUBLE = 0x00000200;
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct PDH_FMT_COUNTERVALUE
+        {
+            [FieldOffset(0)] public uint CStatus;
+            [FieldOffset(8)] public double DoubleValue;
+        }
+
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+        private static extern int PdhOpenQueryW(string dataSource, IntPtr userData, out IntPtr query);
+
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+        private static extern int PdhAddEnglishCounterW(IntPtr query, string fullCounterPath, IntPtr userData, out IntPtr counter);
+
+        [DllImport("pdh.dll")]
+        private static extern int PdhCollectQueryData(IntPtr query);
+
+        [DllImport("pdh.dll")]
+        private static extern int PdhGetFormattedCounterValue(IntPtr counter, uint format, out uint type, out PDH_FMT_COUNTERVALUE value);
+
+        [DllImport("pdh.dll")]
+        private static extern int PdhCloseQuery(IntPtr query);
+
         private readonly FpsMonitor _fpsMonitor = new FpsMonitor();
+
+        private IntPtr _pdhDiskQuery = IntPtr.Zero;
+        private IntPtr _pdhDiskRead = IntPtr.Zero;
+        private IntPtr _pdhDiskWrite = IntPtr.Zero;
+        private bool _pdhDiskReady;
+        private bool _pdhDiskPrimed;
 
         private bool _hasPrevNet;
         private long _prevRx;
@@ -373,8 +577,76 @@ namespace SysPulse
         public SystemMonitor()
         {
             InitNvml();
-            // Prime CPU & Network baselines
+            InitDiskPdh();
+            // Prime CPU, Disk & Network baselines
             Sample();
+        }
+
+        private void InitDiskPdh()
+        {
+            try
+            {
+                if (PdhOpenQueryW(null, IntPtr.Zero, out _pdhDiskQuery) == 0 && _pdhDiskQuery != IntPtr.Zero)
+                {
+                    int r1 = PdhAddEnglishCounterW(_pdhDiskQuery, @"\PhysicalDisk(_Total)\Disk Read Bytes/sec", IntPtr.Zero, out _pdhDiskRead);
+                    int r2 = PdhAddEnglishCounterW(_pdhDiskQuery, @"\PhysicalDisk(_Total)\Disk Write Bytes/sec", IntPtr.Zero, out _pdhDiskWrite);
+                    if (r1 == 0 && r2 == 0)
+                    {
+                        _pdhDiskReady = true;
+                        if (PdhCollectQueryData(_pdhDiskQuery) == 0)
+                            _pdhDiskPrimed = true;
+                    }
+                    else
+                    {
+                        PdhCloseQuery(_pdhDiskQuery);
+                        _pdhDiskQuery = IntPtr.Zero;
+                    }
+                }
+            }
+            catch
+            {
+                _pdhDiskReady = false;
+                if (_pdhDiskQuery != IntPtr.Zero)
+                {
+                    try { PdhCloseQuery(_pdhDiskQuery); } catch { }
+                    _pdhDiskQuery = IntPtr.Zero;
+                }
+            }
+        }
+
+        private void ReadDisk(MetricsSnapshot snap)
+        {
+            if (!_pdhDiskReady || _pdhDiskQuery == IntPtr.Zero)
+            {
+                snap.DiskAvailable = false;
+                return;
+            }
+            try
+            {
+                if (PdhCollectQueryData(_pdhDiskQuery) != 0)
+                {
+                    snap.DiskAvailable = false;
+                    return;
+                }
+                if (!_pdhDiskPrimed)
+                {
+                    _pdhDiskPrimed = true;
+                    snap.DiskAvailable = true;
+                    return;
+                }
+
+                uint type;
+                PDH_FMT_COUNTERVALUE vRead, vWrite;
+                bool okR = PdhGetFormattedCounterValue(_pdhDiskRead, PDH_FMT_DOUBLE, out type, out vRead) == 0 && vRead.CStatus == 0;
+                bool okW = PdhGetFormattedCounterValue(_pdhDiskWrite, PDH_FMT_DOUBLE, out type, out vWrite) == 0 && vWrite.CStatus == 0;
+                snap.DiskAvailable = okR || okW;
+                snap.DiskReadBytesPerSec = okR && vRead.DoubleValue > 0 ? vRead.DoubleValue : 0;
+                snap.DiskWriteBytesPerSec = okW && vWrite.DoubleValue > 0 ? vWrite.DoubleValue : 0;
+            }
+            catch
+            {
+                snap.DiskAvailable = false;
+            }
         }
 
         private void InitNvml()
@@ -421,6 +693,7 @@ namespace SysPulse
             ReadMemory(snap);
             ReadGpu(snap);
             _fpsMonitor.Populate(snap);
+            ReadDisk(snap);
             ReadNetwork(snap);
             return snap;
         }
@@ -881,6 +1154,12 @@ namespace SysPulse
         {
             _disposed = true;
             _fpsMonitor.Dispose();
+            if (_pdhDiskQuery != IntPtr.Zero)
+            {
+                _pdhDiskReady = false;
+                try { PdhCloseQuery(_pdhDiskQuery); } catch { }
+                _pdhDiskQuery = IntPtr.Zero;
+            }
             if (_nvmlReady)
             {
                 _nvmlReady = false;
@@ -1592,6 +1871,36 @@ namespace SysPulse
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
 
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        public const int WM_HOTKEY = 0x0312;
+        public const uint MOD_CONTROL = 0x0002;
+        public const uint MOD_SHIFT = 0x0004;
+        public const uint MOD_NOREPEAT = 0x4000;
+        public const uint VK_L = 0x4C;
+        public const uint EDD_GET_DEVICE_INTERFACE_NAME = 0x00000001;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+        public struct DISPLAY_DEVICE
+        {
+            public int cb;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+            public int StateFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern bool EnumDisplayDevices(string lpDevice, uint iDevNum, ref DISPLAY_DEVICE lpDisplayDevice, uint dwFlags);
+
         public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
         public const int QUNS_RUNNING_D3D_FULL_SCREEN = 3;
     }
@@ -1600,6 +1909,7 @@ namespace SysPulse
     {
         private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunValueName = "SysPulse";
+        private const int HOTKEY_TOGGLE_LOCK = 0x5101;
 
         private readonly AppSettings _settings;
         private readonly SystemMonitor _monitor;
@@ -1609,14 +1919,17 @@ namespace SysPulse
         private IntPtr _trayIconHandle = IntPtr.Zero;
 
         private IntPtr _hwnd = IntPtr.Zero;
+        private HwndSource _hwndSource;
+        private bool _hotKeyRegistered;
         private MetricsSnapshot _lastSnap = new MetricsSnapshot();
 
         // UI elements
         private Border _rootBorder;
         private Border _divider;
-        private TextBlock _cpuLbl, _gpuLbl, _ramLbl, _fpsLbl;
+        private TextBlock _cpuLbl, _gpuLbl, _ramLbl, _fpsLbl, _diskLbl;
         private TextBlock _cpuVal, _gpuVal, _ramVal, _fpsVal;
         private TextBlock _cpuTempVal, _gpuTempVal;
+        private TextBlock _diskReadLbl, _diskWriteLbl, _diskReadVal, _diskWriteVal;
         private TextBlock _upArrow, _downArrow, _upVal, _downVal;
         private WpfRect _cpuBarTrack, _gpuBarTrack, _ramBarTrack;
         private WpfRect _cpuBarFill, _gpuBarFill, _ramBarFill;
@@ -1648,7 +1961,7 @@ namespace SysPulse
 
         // Tooltip elements
         private Border _tooltipBorder;
-        private TextBlock _ttGpuLine, _ttCpuLine, _ttRamLine, _ttFpsLine, _ttNetLine, _ttNicLine;
+        private TextBlock _ttGpuLine, _ttCpuLine, _ttRamLine, _ttFpsLine, _ttDiskLine, _ttNetLine, _ttNicLine;
 
         public OverlayWindow(AppSettings settings)
         {
@@ -1728,6 +2041,7 @@ namespace SysPulse
             _ttGpuLine = MakeTooltipLine(false);
             _ttRamLine = MakeTooltipLine(false);
             _ttFpsLine = MakeTooltipLine(false);
+            _ttDiskLine = MakeTooltipLine(false);
             _ttNetLine = MakeTooltipLine(false);
             _ttNicLine = MakeTooltipLine(false);
             _ttNicLine.Opacity = 0.72;
@@ -1737,6 +2051,7 @@ namespace SysPulse
             sp.Children.Add(_ttGpuLine);
             sp.Children.Add(_ttRamLine);
             sp.Children.Add(_ttFpsLine);
+            sp.Children.Add(_ttDiskLine);
             sp.Children.Add(_ttNetLine);
             sp.Children.Add(_ttNicLine);
 
@@ -1791,15 +2106,28 @@ namespace SysPulse
             return true;
         }
 
+        private double GetScaleFactor()
+        {
+            if (_settings.Scale == ScalePreset.Compact) return 0.90;
+            if (_settings.Scale == ScalePreset.Large) return 1.18;
+            return 1.00;
+        }
+
         private void BuildPalette()
         {
             _isDark = IsDarkTheme();
+            byte taskbarAlpha;
+            byte floatAlpha;
             if (_isDark)
             {
+                if (_settings.Opacity == OpacityPreset.Subtle) { taskbarAlpha = 95; floatAlpha = 175; }
+                else if (_settings.Opacity == OpacityPreset.Solid) { taskbarAlpha = 220; floatAlpha = 250; }
+                else { taskbarAlpha = 140; floatAlpha = 228; }
+
                 _bgBrush = _settings.Mode == DisplayMode.Taskbar
-                    ? new SolidColorBrush(MediaColor.FromArgb(140, 32, 34, 38))
-                    : new SolidColorBrush(MediaColor.FromArgb(228, 28, 30, 34));
-                _bgHoverBrush = new SolidColorBrush(MediaColor.FromArgb(205, 44, 47, 53));
+                    ? new SolidColorBrush(MediaColor.FromArgb(taskbarAlpha, 32, 34, 38))
+                    : new SolidColorBrush(MediaColor.FromArgb(floatAlpha, 28, 30, 34));
+                _bgHoverBrush = new SolidColorBrush(MediaColor.FromArgb((byte)Math.Min(255, Math.Max((int)taskbarAlpha + 40, 205)), 44, 47, 53));
                 _borderBrush = new SolidColorBrush(MediaColor.FromArgb(52, 255, 255, 255));
                 _labelBrush = new SolidColorBrush(MediaColor.FromArgb(185, 195, 200, 208));
                 _valueBrush = new SolidColorBrush(MediaColor.FromArgb(245, 244, 246, 250));
@@ -1813,10 +2141,14 @@ namespace SysPulse
             }
             else
             {
+                if (_settings.Opacity == OpacityPreset.Subtle) { taskbarAlpha = 105; floatAlpha = 185; }
+                else if (_settings.Opacity == OpacityPreset.Solid) { taskbarAlpha = 230; floatAlpha = 252; }
+                else { taskbarAlpha = 155; floatAlpha = 236; }
+
                 _bgBrush = _settings.Mode == DisplayMode.Taskbar
-                    ? new SolidColorBrush(MediaColor.FromArgb(155, 248, 249, 251))
-                    : new SolidColorBrush(MediaColor.FromArgb(236, 248, 249, 252));
-                _bgHoverBrush = new SolidColorBrush(MediaColor.FromArgb(225, 255, 255, 255));
+                    ? new SolidColorBrush(MediaColor.FromArgb(taskbarAlpha, 248, 249, 251))
+                    : new SolidColorBrush(MediaColor.FromArgb(floatAlpha, 248, 249, 252));
+                _bgHoverBrush = new SolidColorBrush(MediaColor.FromArgb((byte)Math.Min(255, Math.Max((int)taskbarAlpha + 40, 225)), 255, 255, 255));
                 _borderBrush = new SolidColorBrush(MediaColor.FromArgb(30, 0, 0, 0));
                 _labelBrush = new SolidColorBrush(MediaColor.FromArgb(190, 82, 89, 98));
                 _valueBrush = new SolidColorBrush(MediaColor.FromArgb(245, 24, 28, 34));
@@ -1835,16 +2167,17 @@ namespace SysPulse
                     ? new SolidColorBrush(MediaColor.FromArgb(244, 30, 32, 36))
                     : new SolidColorBrush(MediaColor.FromArgb(248, 252, 253, 255));
                 _tooltipBorder.BorderBrush = _borderBrush;
-                foreach (var tb in new[] { _ttCpuLine, _ttGpuLine, _ttRamLine, _ttFpsLine, _ttNetLine, _ttNicLine })
+                foreach (var tb in new[] { _ttCpuLine, _ttGpuLine, _ttRamLine, _ttFpsLine, _ttDiskLine, _ttNetLine, _ttNicLine })
                     tb.Foreground = _valueBrush;
             }
         }
 
         private void BuildUI()
         {
-            _cpuLbl = _gpuLbl = _ramLbl = _fpsLbl = null;
+            _cpuLbl = _gpuLbl = _ramLbl = _fpsLbl = _diskLbl = null;
             _cpuVal = _gpuVal = _ramVal = _fpsVal = null;
             _cpuTempVal = _gpuTempVal = null;
+            _diskReadLbl = _diskWriteLbl = _diskReadVal = _diskWriteVal = null;
             _upArrow = _downArrow = _upVal = _downVal = null;
             _cpuBarTrack = _gpuBarTrack = _ramBarTrack = null;
             _cpuBarFill = _gpuBarFill = _ramBarFill = null;
@@ -1861,6 +2194,7 @@ namespace SysPulse
             else
                 BuildTwoRowLayout();
 
+            double sc = GetScaleFactor();
             _rootBorder = new Border
             {
                 Background = _bgBrush,
@@ -1868,8 +2202,8 @@ namespace SysPulse
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(_settings.Mode == DisplayMode.Taskbar ? 6 : 10),
                 Padding = _settings.Layout == LayoutMode.SingleLine
-                    ? new Thickness(10, 4, 10, 4)
-                    : new Thickness(10, 3, 10, 3),
+                    ? new Thickness(Math.Round(10 * sc), Math.Round(4 * sc), Math.Round(10 * sc), Math.Round(4 * sc))
+                    : new Thickness(Math.Round(10 * sc), Math.Round(3 * sc), Math.Round(10 * sc), Math.Round(3 * sc)),
                 Child = _contentHost,
                 SnapsToDevicePixels = true
             };
@@ -1882,6 +2216,7 @@ namespace SysPulse
             out TextBlock lbl, out TextBlock usageVal, out TextBlock tempVal,
             out WpfRect track, out WpfRect fill, double valWidth, double tempWidth, bool compact)
         {
+            double sc = GetScaleFactor();
             usageVal = null;
             tempVal = null;
             track = null;
@@ -1903,11 +2238,11 @@ namespace SysPulse
             {
                 Text = label,
                 FontFamily = LabelFont,
-                FontSize = compact ? 9.5 : 10.5,
+                FontSize = (compact ? 9.5 : 10.5) * sc,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = _labelBrush,
                 VerticalAlignment = MediaVerticalAlignment.Center,
-                Margin = new Thickness(0, 0, compact ? 3 : 4, 0)
+                Margin = new Thickness(0, 0, (compact ? 3 : 4) * sc, 0)
             };
             row.Children.Add(lbl);
 
@@ -1917,10 +2252,10 @@ namespace SysPulse
                 {
                     Text = "  0%",
                     FontFamily = MonoFont,
-                    FontSize = compact ? 10.5 : 11.5,
+                    FontSize = (compact ? 10.5 : 11.5) * sc,
                     FontWeight = FontWeights.Medium,
                     Foreground = _valueBrush,
-                    Width = valWidth,
+                    Width = Math.Ceiling(valWidth * sc),
                     TextAlignment = TextAlignment.Right,
                     VerticalAlignment = MediaVerticalAlignment.Center
                 };
@@ -1933,13 +2268,13 @@ namespace SysPulse
                 {
                     Text = "--°C",
                     FontFamily = MonoFont,
-                    FontSize = compact ? 10.5 : 11.5,
+                    FontSize = (compact ? 10.5 : 11.5) * sc,
                     FontWeight = FontWeights.Medium,
                     Foreground = _valueBrush,
-                    Width = tempWidth,
+                    Width = Math.Ceiling(tempWidth * sc),
                     TextAlignment = TextAlignment.Right,
                     VerticalAlignment = MediaVerticalAlignment.Center,
-                    Margin = showUsage ? new Thickness(compact ? 4 : 5, 0, 0, 0) : new Thickness(0)
+                    Margin = showUsage ? new Thickness((compact ? 4 : 5) * sc, 0, 0, 0) : new Thickness(0)
                 };
                 row.Children.Add(tempVal);
             }
@@ -1948,9 +2283,10 @@ namespace SysPulse
 
             if (showUsage)
             {
+                double barH = sc > 1.05 ? 2.5 : 2;
                 var barGrid = new Grid
                 {
-                    Height = 2,
+                    Height = barH,
                     Margin = new Thickness(0, compact ? 1 : 2, 0, 0),
                     HorizontalAlignment = MediaHorizontalAlignment.Stretch,
                     Visibility = _settings.ShowUsageBars ? Visibility.Visible : Visibility.Collapsed
@@ -1961,7 +2297,7 @@ namespace SysPulse
                     RadiusX = 1,
                     RadiusY = 1,
                     Fill = _trackBrush,
-                    Height = 2,
+                    Height = barH,
                     HorizontalAlignment = MediaHorizontalAlignment.Stretch
                 };
 
@@ -1970,7 +2306,7 @@ namespace SysPulse
                     RadiusX = 1,
                     RadiusY = 1,
                     Fill = _accentNormal,
-                    Height = 2,
+                    Height = barH,
                     Width = 0,
                     HorizontalAlignment = MediaHorizontalAlignment.Left
                 };
@@ -1985,66 +2321,71 @@ namespace SysPulse
 
         private List<FrameworkElement> BuildSystemCells(bool compact)
         {
+            double sc = GetScaleFactor();
             var cells = new List<FrameworkElement>();
             double valW = compact ? 29 : 32;
             double tempW = compact ? 37 : 42;
 
-            if (_settings.ShowCpuUsage || _settings.ShowCpuTemp)
+            foreach (string token in _settings.GetNormalizedMetricOrder())
             {
-                cells.Add(CreateMetricCell("CPU", _settings.ShowCpuUsage, _settings.ShowCpuTemp,
-                    out _cpuLbl, out _cpuVal, out _cpuTempVal,
-                    out _cpuBarTrack, out _cpuBarFill, valW, tempW, compact));
-            }
-            if (_settings.ShowGpuUsage || _settings.ShowGpuTemp)
-            {
-                cells.Add(CreateMetricCell("GPU", _settings.ShowGpuUsage, _settings.ShowGpuTemp,
-                    out _gpuLbl, out _gpuVal, out _gpuTempVal,
-                    out _gpuBarTrack, out _gpuBarFill, valW, tempW, compact));
-            }
-            if (_settings.ShowRamUsage)
-            {
-                TextBlock unusedTemp;
-                cells.Add(CreateMetricCell("RAM", true, false,
-                    out _ramLbl, out _ramVal, out unusedTemp,
-                    out _ramBarTrack, out _ramBarFill, valW, tempW, compact));
-            }
-            if (_settings.ShowFps)
-            {
-                var fpsRow = new StackPanel
+                if (token == "CPU" && (_settings.ShowCpuUsage || _settings.ShowCpuTemp))
                 {
-                    Orientation = MediaOrientation.Horizontal,
-                    VerticalAlignment = MediaVerticalAlignment.Center
-                };
-                _fpsLbl = new TextBlock
+                    cells.Add(CreateMetricCell("CPU", _settings.ShowCpuUsage, _settings.ShowCpuTemp,
+                        out _cpuLbl, out _cpuVal, out _cpuTempVal,
+                        out _cpuBarTrack, out _cpuBarFill, valW, tempW, compact));
+                }
+                else if (token == "GPU" && (_settings.ShowGpuUsage || _settings.ShowGpuTemp))
                 {
-                    Text = "FPS",
-                    FontFamily = LabelFont,
-                    FontSize = compact ? 9.5 : 10.5,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = _labelBrush,
-                    VerticalAlignment = MediaVerticalAlignment.Center,
-                    Margin = new Thickness(0, 0, compact ? 3 : 4, 0)
-                };
-                _fpsVal = new TextBlock
+                    cells.Add(CreateMetricCell("GPU", _settings.ShowGpuUsage, _settings.ShowGpuTemp,
+                        out _gpuLbl, out _gpuVal, out _gpuTempVal,
+                        out _gpuBarTrack, out _gpuBarFill, valW, tempW, compact));
+                }
+                else if (token == "RAM" && _settings.ShowRamUsage)
                 {
-                    Text = " --",
-                    FontFamily = MonoFont,
-                    FontSize = compact ? 10.5 : 11.5,
-                    FontWeight = FontWeights.Medium,
-                    Foreground = _valueBrush,
-                    Width = compact ? 29 : 32,
-                    TextAlignment = TextAlignment.Right,
-                    VerticalAlignment = MediaVerticalAlignment.Center
-                };
-                fpsRow.Children.Add(_fpsLbl);
-                fpsRow.Children.Add(_fpsVal);
-                cells.Add(fpsRow);
+                    TextBlock unusedTemp;
+                    cells.Add(CreateMetricCell("RAM", true, false,
+                        out _ramLbl, out _ramVal, out unusedTemp,
+                        out _ramBarTrack, out _ramBarFill, valW, tempW, compact));
+                }
+                else if (token == "FPS" && _settings.ShowFps)
+                {
+                    var fpsRow = new StackPanel
+                    {
+                        Orientation = MediaOrientation.Horizontal,
+                        VerticalAlignment = MediaVerticalAlignment.Center
+                    };
+                    _fpsLbl = new TextBlock
+                    {
+                        Text = "FPS",
+                        FontFamily = LabelFont,
+                        FontSize = (compact ? 9.5 : 10.5) * sc,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = _labelBrush,
+                        VerticalAlignment = MediaVerticalAlignment.Center,
+                        Margin = new Thickness(0, 0, (compact ? 3 : 4) * sc, 0)
+                    };
+                    _fpsVal = new TextBlock
+                    {
+                        Text = " --",
+                        FontFamily = MonoFont,
+                        FontSize = (compact ? 10.5 : 11.5) * sc,
+                        FontWeight = FontWeights.Medium,
+                        Foreground = _valueBrush,
+                        Width = Math.Ceiling((compact ? 29 : 32) * sc),
+                        TextAlignment = TextAlignment.Right,
+                        VerticalAlignment = MediaVerticalAlignment.Center
+                    };
+                    fpsRow.Children.Add(_fpsLbl);
+                    fpsRow.Children.Add(_fpsVal);
+                    cells.Add(fpsRow);
+                }
             }
 
+            double gap = Math.Round(10 * sc);
             for (int i = 0; i < cells.Count; i++)
             {
                 if (i < cells.Count - 1)
-                    cells[i].Margin = new Thickness(0, 0, 10, 0);
+                    cells[i].Margin = new Thickness(0, 0, gap, 0);
             }
 
             return cells;
@@ -2054,6 +2395,7 @@ namespace SysPulse
         {
             if (!_settings.ShowNetDown && !_settings.ShowNetUp) return null;
 
+            double sc = GetScaleFactor();
             var netRow = new StackPanel
             {
                 Orientation = MediaOrientation.Horizontal,
@@ -2067,7 +2409,7 @@ namespace SysPulse
                 {
                     Text = "↓",
                     FontFamily = LabelFont,
-                    FontSize = compact ? 10 : 11,
+                    FontSize = (compact ? 10 : 11) * sc,
                     FontWeight = FontWeights.Bold,
                     Foreground = _downBrush,
                     VerticalAlignment = MediaVerticalAlignment.Center,
@@ -2077,12 +2419,12 @@ namespace SysPulse
                 {
                     Text = "0 KB/s",
                     FontFamily = MonoFont,
-                    FontSize = compact ? 10 : 11,
+                    FontSize = (compact ? 10 : 11) * sc,
                     Foreground = _valueBrush,
-                    Width = compact ? 54 : 58,
+                    Width = Math.Ceiling((compact ? 54 : 58) * sc),
                     TextAlignment = TextAlignment.Right,
                     VerticalAlignment = MediaVerticalAlignment.Center,
-                    Margin = _settings.ShowNetUp ? new Thickness(0, 0, pairGap, 0) : new Thickness(0)
+                    Margin = _settings.ShowNetUp ? new Thickness(0, 0, Math.Round(pairGap * sc), 0) : new Thickness(0)
                 };
                 netRow.Children.Add(_downArrow);
                 netRow.Children.Add(_downVal);
@@ -2094,7 +2436,7 @@ namespace SysPulse
                 {
                     Text = "↑",
                     FontFamily = LabelFont,
-                    FontSize = compact ? 10 : 11,
+                    FontSize = (compact ? 10 : 11) * sc,
                     FontWeight = FontWeights.Bold,
                     Foreground = _upBrush,
                     VerticalAlignment = MediaVerticalAlignment.Center,
@@ -2104,9 +2446,9 @@ namespace SysPulse
                 {
                     Text = "0 KB/s",
                     FontFamily = MonoFont,
-                    FontSize = compact ? 10 : 11,
+                    FontSize = (compact ? 10 : 11) * sc,
                     Foreground = _valueBrush,
-                    Width = compact ? 54 : 58,
+                    Width = Math.Ceiling((compact ? 54 : 58) * sc),
                     TextAlignment = TextAlignment.Right,
                     VerticalAlignment = MediaVerticalAlignment.Center
                 };
@@ -2117,56 +2459,273 @@ namespace SysPulse
             return netRow;
         }
 
+        private StackPanel BuildDiskPanel(bool compact, double pairGap)
+        {
+            if (!_settings.ShowDiskRead && !_settings.ShowDiskWrite) return null;
+
+            double sc = GetScaleFactor();
+            var diskRow = new StackPanel
+            {
+                Orientation = MediaOrientation.Horizontal,
+                VerticalAlignment = MediaVerticalAlignment.Center,
+                HorizontalAlignment = MediaHorizontalAlignment.Center
+            };
+
+            _diskLbl = new TextBlock
+            {
+                Text = "DISK",
+                FontFamily = LabelFont,
+                FontSize = (compact ? 9.5 : 10.5) * sc,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = _labelBrush,
+                VerticalAlignment = MediaVerticalAlignment.Center,
+                Margin = new Thickness(0, 0, (compact ? 3 : 4) * sc, 0)
+            };
+            diskRow.Children.Add(_diskLbl);
+
+            if (_settings.ShowDiskRead)
+            {
+                _diskReadLbl = new TextBlock
+                {
+                    Text = "R",
+                    FontFamily = LabelFont,
+                    FontSize = (compact ? 9.5 : 10) * sc,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = _accentNormal,
+                    VerticalAlignment = MediaVerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 2, 0)
+                };
+                _diskReadVal = new TextBlock
+                {
+                    Text = "0 KB/s",
+                    FontFamily = MonoFont,
+                    FontSize = (compact ? 10 : 11) * sc,
+                    Foreground = _valueBrush,
+                    Width = Math.Ceiling((compact ? 54 : 58) * sc),
+                    TextAlignment = TextAlignment.Right,
+                    VerticalAlignment = MediaVerticalAlignment.Center,
+                    Margin = _settings.ShowDiskWrite ? new Thickness(0, 0, Math.Round(pairGap * sc), 0) : new Thickness(0)
+                };
+                diskRow.Children.Add(_diskReadLbl);
+                diskRow.Children.Add(_diskReadVal);
+            }
+
+            if (_settings.ShowDiskWrite)
+            {
+                _diskWriteLbl = new TextBlock
+                {
+                    Text = "W",
+                    FontFamily = LabelFont,
+                    FontSize = (compact ? 9.5 : 10) * sc,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = _upBrush,
+                    VerticalAlignment = MediaVerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 2, 0)
+                };
+                _diskWriteVal = new TextBlock
+                {
+                    Text = "0 KB/s",
+                    FontFamily = MonoFont,
+                    FontSize = (compact ? 10 : 11) * sc,
+                    Foreground = _valueBrush,
+                    Width = Math.Ceiling((compact ? 54 : 58) * sc),
+                    TextAlignment = TextAlignment.Right,
+                    VerticalAlignment = MediaVerticalAlignment.Center
+                };
+                diskRow.Children.Add(_diskWriteLbl);
+                diskRow.Children.Add(_diskWriteVal);
+            }
+
+            return diskRow;
+        }
+
         private void BuildSingleLineLayout()
         {
             _contentHost.Orientation = MediaOrientation.Horizontal;
-
-            var sysCells = BuildSystemCells(false);
+            double sc = GetScaleFactor();
+            double gap = Math.Round(10 * sc);
+            var order = _settings.GetNormalizedMetricOrder();
             var netPanel = BuildNetworkPanel(false, 10);
+            var diskPanel = BuildDiskPanel(false, 8);
 
-            foreach (var cell in sysCells)
-                _contentHost.Children.Add(cell);
-
-            if (sysCells.Count > 0 && netPanel != null)
+            var elements = new List<FrameworkElement>();
+            double valW = 32;
+            double tempW = 42;
+            foreach (string token in order)
             {
-                sysCells[sysCells.Count - 1].Margin = new Thickness(0, 0, 10, 0);
-                _divider = new Border
+                FrameworkElement el = null;
+                if (token == "CPU" && (_settings.ShowCpuUsage || _settings.ShowCpuTemp))
+                    el = CreateMetricCell("CPU", _settings.ShowCpuUsage, _settings.ShowCpuTemp,
+                        out _cpuLbl, out _cpuVal, out _cpuTempVal,
+                        out _cpuBarTrack, out _cpuBarFill, valW, tempW, false);
+                else if (token == "GPU" && (_settings.ShowGpuUsage || _settings.ShowGpuTemp))
+                    el = CreateMetricCell("GPU", _settings.ShowGpuUsage, _settings.ShowGpuTemp,
+                        out _gpuLbl, out _gpuVal, out _gpuTempVal,
+                        out _gpuBarTrack, out _gpuBarFill, valW, tempW, false);
+                else if (token == "RAM" && _settings.ShowRamUsage)
                 {
-                    Width = 1,
-                    Height = 16,
-                    Background = _dividerBrush,
-                    VerticalAlignment = MediaVerticalAlignment.Center,
-                    Margin = new Thickness(0, 0, 10, 0)
-                };
-                _contentHost.Children.Add(_divider);
+                    TextBlock unusedTemp;
+                    el = CreateMetricCell("RAM", true, false,
+                        out _ramLbl, out _ramVal, out unusedTemp,
+                        out _ramBarTrack, out _ramBarFill, valW, tempW, false);
+                }
+                else if (token == "FPS" && _settings.ShowFps)
+                {
+                    var fpsRow = new StackPanel
+                    {
+                        Orientation = MediaOrientation.Horizontal,
+                        VerticalAlignment = MediaVerticalAlignment.Center
+                    };
+                    _fpsLbl = new TextBlock
+                    {
+                        Text = "FPS",
+                        FontFamily = LabelFont,
+                        FontSize = 10.5 * sc,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = _labelBrush,
+                        VerticalAlignment = MediaVerticalAlignment.Center,
+                        Margin = new Thickness(0, 0, 4 * sc, 0)
+                    };
+                    _fpsVal = new TextBlock
+                    {
+                        Text = " --",
+                        FontFamily = MonoFont,
+                        FontSize = 11.5 * sc,
+                        FontWeight = FontWeights.Medium,
+                        Foreground = _valueBrush,
+                        Width = Math.Ceiling(32 * sc),
+                        TextAlignment = TextAlignment.Right,
+                        VerticalAlignment = MediaVerticalAlignment.Center
+                    };
+                    fpsRow.Children.Add(_fpsLbl);
+                    fpsRow.Children.Add(_fpsVal);
+                    el = fpsRow;
+                }
+                else if (token == "DISK" && diskPanel != null)
+                {
+                    el = diskPanel;
+                }
+                else if (token == "NET" && netPanel != null)
+                {
+                    el = netPanel;
+                }
+
+                if (el != null) elements.Add(el);
             }
 
-            if (netPanel != null)
-                _contentHost.Children.Add(netPanel);
+            for (int i = 0; i < elements.Count; i++)
+            {
+                var cur = elements[i];
+                bool isLast = (i == elements.Count - 1);
+                bool curIsIo = (cur == netPanel || cur == diskPanel);
+                bool nextIsIo = !isLast && (elements[i + 1] == netPanel || elements[i + 1] == diskPanel);
+
+                cur.Margin = isLast ? new Thickness(0) : new Thickness(0, 0, gap, 0);
+                _contentHost.Children.Add(cur);
+
+                if (!isLast && (curIsIo || nextIsIo))
+                {
+                    var div = new Border
+                    {
+                        Width = 1,
+                        Height = Math.Round(16 * sc),
+                        Background = _dividerBrush,
+                        VerticalAlignment = MediaVerticalAlignment.Center,
+                        Margin = new Thickness(0, 0, gap, 0)
+                    };
+                    if (_divider == null) _divider = div;
+                    _contentHost.Children.Add(div);
+                }
+            }
         }
 
         private void BuildTwoRowLayout()
         {
             _contentHost.Orientation = MediaOrientation.Vertical;
+            double sc = GetScaleFactor();
+            double gap = Math.Round(10 * sc);
 
             var sysCells = BuildSystemCells(true);
             var netPanel = BuildNetworkPanel(true, 14);
+            var diskPanel = BuildDiskPanel(true, 8);
+            var order = _settings.GetNormalizedMetricOrder();
 
-            if (sysCells.Count > 0)
+            bool ioFirst = false;
+            foreach (string token in order)
             {
-                var topRow = new StackPanel
+                if ((token == "NET" && netPanel != null) || (token == "DISK" && diskPanel != null))
                 {
-                    Orientation = MediaOrientation.Horizontal,
-                    HorizontalAlignment = MediaHorizontalAlignment.Center,
-                    Margin = netPanel != null ? new Thickness(0, 0, 0, 3) : new Thickness(0)
-                };
-                foreach (var cell in sysCells)
-                    topRow.Children.Add(cell);
-                _contentHost.Children.Add(topRow);
+                    ioFirst = true;
+                    break;
+                }
+                if ((token == "CPU" && (_settings.ShowCpuUsage || _settings.ShowCpuTemp)) ||
+                    (token == "GPU" && (_settings.ShowGpuUsage || _settings.ShowGpuTemp)) ||
+                    (token == "RAM" && _settings.ShowRamUsage) ||
+                    (token == "FPS" && _settings.ShowFps))
+                    break;
             }
 
-            if (netPanel != null)
-                _contentHost.Children.Add(netPanel);
+            StackPanel sysRow = null;
+            if (sysCells.Count > 0)
+            {
+                sysRow = new StackPanel
+                {
+                    Orientation = MediaOrientation.Horizontal,
+                    HorizontalAlignment = MediaHorizontalAlignment.Center
+                };
+                foreach (var cell in sysCells)
+                    sysRow.Children.Add(cell);
+            }
+
+            StackPanel ioRow = null;
+            var ioItems = new List<FrameworkElement>();
+            foreach (string token in order)
+            {
+                if (token == "DISK" && diskPanel != null) ioItems.Add(diskPanel);
+                else if (token == "NET" && netPanel != null) ioItems.Add(netPanel);
+            }
+            if (ioItems.Count > 0)
+            {
+                ioRow = new StackPanel
+                {
+                    Orientation = MediaOrientation.Horizontal,
+                    HorizontalAlignment = MediaHorizontalAlignment.Center
+                };
+                for (int i = 0; i < ioItems.Count; i++)
+                {
+                    bool isLast = (i == ioItems.Count - 1);
+                    ioItems[i].Margin = isLast ? new Thickness(0) : new Thickness(0, 0, gap, 0);
+                    ioRow.Children.Add(ioItems[i]);
+                    if (!isLast)
+                    {
+                        var div = new Border
+                        {
+                            Width = 1,
+                            Height = Math.Round(12 * sc),
+                            Background = _dividerBrush,
+                            VerticalAlignment = MediaVerticalAlignment.Center,
+                            Margin = new Thickness(0, 0, gap, 0)
+                        };
+                        ioRow.Children.Add(div);
+                    }
+                }
+            }
+
+            if (ioFirst && ioRow != null)
+            {
+                ioRow.Margin = sysRow != null ? new Thickness(0, 0, 0, 3) : new Thickness(0);
+                _contentHost.Children.Add(ioRow);
+                if (sysRow != null) _contentHost.Children.Add(sysRow);
+            }
+            else
+            {
+                if (sysRow != null)
+                {
+                    sysRow.Margin = ioRow != null ? new Thickness(0, 0, 0, 3) : new Thickness(0);
+                    _contentHost.Children.Add(sysRow);
+                }
+                if (ioRow != null) _contentHost.Children.Add(ioRow);
+            }
         }
 
         private void RebuildVisuals()
@@ -2195,6 +2754,52 @@ namespace SysPulse
             ex |= NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE;
             NativeMethods.SetWindowLong(_hwnd, NativeMethods.GWL_EXSTYLE, ex);
             ApplyClickThrough();
+
+            _hwndSource = HwndSource.FromHwnd(_hwnd);
+            if (_hwndSource != null)
+            {
+                _hwndSource.AddHook(WndProc);
+                try
+                {
+                    _hotKeyRegistered = NativeMethods.RegisterHotKey(
+                        _hwnd,
+                        HOTKEY_TOGGLE_LOCK,
+                        NativeMethods.MOD_CONTROL | NativeMethods.MOD_SHIFT | NativeMethods.MOD_NOREPEAT,
+                        NativeMethods.VK_L);
+                }
+                catch { _hotKeyRegistered = false; }
+            }
+        }
+
+        private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == NativeMethods.WM_HOTKEY && wParam.ToInt32() == HOTKEY_TOGGLE_LOCK)
+            {
+                ToggleClickThrough(true);
+                handled = true;
+            }
+            return IntPtr.Zero;
+        }
+
+        private void ToggleClickThrough(bool showNotice)
+        {
+            _settings.ClickThrough = !_settings.ClickThrough;
+            _settings.Save();
+            ApplyClickThrough();
+            if (showNotice && _trayIcon != null)
+            {
+                if (_settings.ClickThrough)
+                {
+                    string hint = _hotKeyRegistered
+                        ? "Right-click the SysPulse tray icon or press Ctrl+Shift+L to unlock."
+                        : "Right-click the SysPulse tray icon to unlock.";
+                    _trayIcon.ShowBalloonTip(3500, "SysPulse — Click-Through Enabled", hint, WinForms.ToolTipIcon.Info);
+                }
+                else
+                {
+                    _trayIcon.ShowBalloonTip(2000, "SysPulse — Unlocked", "Mouse clicks on the overlay are enabled again.", WinForms.ToolTipIcon.Info);
+                }
+            }
         }
 
         private void ApplyClickThrough()
@@ -2274,6 +2879,10 @@ namespace SysPulse
                     : FormatTemp(double.NaN, _settings.GpuTempUnit);
                 _gpuTempVal.Foreground = s.GpuAvailable ? GetTempBrush(s.GpuTempC) : _valueBrush;
             }
+            if (_diskReadVal != null)
+                _diskReadVal.Text = s.DiskAvailable ? FormatByteRate(s.DiskReadBytesPerSec) : "--";
+            if (_diskWriteVal != null)
+                _diskWriteVal.Text = s.DiskAvailable ? FormatByteRate(s.DiskWriteBytesPerSec) : "--";
             if (_downVal != null)
                 _downVal.Text = FormatRate(s.NetDownBytesPerSec);
             if (_upVal != null)
@@ -2310,6 +2919,9 @@ namespace SysPulse
                 _ttFpsLine.Text = string.Format("FPS      --    ({0})",
                     string.IsNullOrEmpty(s.FpsStatus) ? "waiting for game" : s.FpsStatus);
             _ttFpsLine.Visibility = _settings.ShowFps ? Visibility.Visible : Visibility.Collapsed;
+            _ttDiskLine.Text = s.DiskAvailable
+                ? string.Format("DISK  R {0}   W {1}", FormatByteRate(s.DiskReadBytesPerSec), FormatByteRate(s.DiskWriteBytesPerSec))
+                : "DISK  N/A";
             _ttNetLine.Text = string.Format("NET   ↓ {0}   ↑ {1}",
                 FormatRate(s.NetDownBytesPerSec), FormatRate(s.NetUpBytesPerSec));
 
@@ -2320,6 +2932,8 @@ namespace SysPulse
                 adapterText += "  |  " + s.GpuName;
             if (!string.IsNullOrEmpty(s.CpuTempSource))
                 adapterText += "  |  CPU: " + s.CpuTempSource;
+            else if (_settings.ShowCpuTemp)
+                adapterText += "  |  CPU Temp: N/A (ACPI/LHM)";
             _ttNicLine.Text = adapterText;
 
             // Keep tray tooltip updated (WinForms limit is 63 chars)
@@ -2370,6 +2984,16 @@ namespace SysPulse
             fill.Fill = pct >= 90 ? _accentHigh : (pct >= 70 ? _accentWarn : _accentNormal);
         }
 
+        private static string FormatByteRate(double bytesPerSec)
+        {
+            if (bytesPerSec < 1024) return string.Format("{0:0} B/s", bytesPerSec);
+            double kb = bytesPerSec / 1024.0;
+            if (kb < 1000) return string.Format("{0:0} KB/s", kb);
+            double mb = kb / 1024.0;
+            if (mb < 1000) return string.Format("{0:0.0} MB/s", mb);
+            return string.Format("{0:0.00} GB/s", mb / 1024.0);
+        }
+
         private string FormatRate(double bytesPerSec)
         {
             if (_settings.NetUnit == NetUnitMode.Bits)
@@ -2381,12 +3005,7 @@ namespace SysPulse
                 return string.Format("{0:0.00} Gbps", bps / 1000000000.0);
             }
 
-            if (bytesPerSec < 1024) return string.Format("{0:0} B/s", bytesPerSec);
-            double kb = bytesPerSec / 1024.0;
-            if (kb < 1000) return string.Format("{0:0} KB/s", kb);
-            double mb = kb / 1024.0;
-            if (mb < 1000) return string.Format("{0:0.0} MB/s", mb);
-            return string.Format("{0:0.00} GB/s", mb / 1024.0);
+            return FormatByteRate(bytesPerSec);
         }
 
         private double GetDpiScaleX()
@@ -2405,17 +3024,90 @@ namespace SysPulse
                 : 1.0;
         }
 
+        private static string GetStableMonitorId(WinForms.Screen scr)
+        {
+            if (scr == null) return "";
+            try
+            {
+                var dd = new NativeMethods.DISPLAY_DEVICE();
+                dd.cb = Marshal.SizeOf(typeof(NativeMethods.DISPLAY_DEVICE));
+                if (NativeMethods.EnumDisplayDevices(scr.DeviceName, 0, ref dd, NativeMethods.EDD_GET_DEVICE_INTERFACE_NAME) &&
+                    !string.IsNullOrEmpty(dd.DeviceID))
+                    return dd.DeviceID;
+            }
+            catch { }
+            return "";
+        }
+
+        private static string GetScreenBoundsKey(WinForms.Screen scr)
+        {
+            if (scr == null) return "";
+            var b = scr.Bounds;
+            return string.Format(CultureInfo.InvariantCulture, "{0},{1},{2},{3}", b.X, b.Y, b.Width, b.Height);
+        }
+
+        private static string GetScreenOffsetKey(WinForms.Screen scr)
+        {
+            if (scr == null || scr.Primary) return "Primary";
+            string stableId = GetStableMonitorId(scr);
+            if (!string.IsNullOrEmpty(stableId)) return stableId;
+            return scr.DeviceName ?? "Primary";
+        }
+
+        private void SaveTargetScreenMetadata(WinForms.Screen scr)
+        {
+            if (scr == null || scr.Primary)
+            {
+                _settings.TargetScreen = "Primary";
+                _settings.TargetScreenId = "";
+                _settings.TargetScreenBounds = "";
+                return;
+            }
+            _settings.TargetScreen = scr.DeviceName;
+            _settings.TargetScreenId = GetStableMonitorId(scr);
+            _settings.TargetScreenBounds = GetScreenBoundsKey(scr);
+        }
+
         private WinForms.Screen ResolveTargetScreen()
         {
             string target = _settings.TargetScreen;
-            if (string.IsNullOrEmpty(target) || string.Equals(target, "Primary", StringComparison.OrdinalIgnoreCase))
+            bool wantsPrimary = string.IsNullOrEmpty(target) ||
+                                string.Equals(target, "Primary", StringComparison.OrdinalIgnoreCase);
+            if (wantsPrimary && string.IsNullOrEmpty(_settings.TargetScreenId))
                 return WinForms.Screen.PrimaryScreen;
 
-            foreach (var scr in WinForms.Screen.AllScreens)
+            var all = WinForms.Screen.AllScreens;
+
+            // 1. Prefer stable hardware monitor DeviceID (survives reboot / DISPLAYx renumbering)
+            if (!string.IsNullOrEmpty(_settings.TargetScreenId))
             {
-                if (string.Equals(scr.DeviceName, target, StringComparison.OrdinalIgnoreCase))
-                    return scr;
+                foreach (var scr in all)
+                {
+                    if (string.Equals(GetStableMonitorId(scr), _settings.TargetScreenId, StringComparison.OrdinalIgnoreCase))
+                        return scr;
+                }
             }
+
+            // 2. Fallback to exact bounds (position + resolution)
+            if (!string.IsNullOrEmpty(_settings.TargetScreenBounds))
+            {
+                foreach (var scr in all)
+                {
+                    if (string.Equals(GetScreenBoundsKey(scr), _settings.TargetScreenBounds, StringComparison.Ordinal))
+                        return scr;
+                }
+            }
+
+            // 3. Final fallback to legacy \\.\DISPLAYx device name
+            if (!wantsPrimary)
+            {
+                foreach (var scr in all)
+                {
+                    if (string.Equals(scr.DeviceName, target, StringComparison.OrdinalIgnoreCase))
+                        return scr;
+                }
+            }
+
             return WinForms.Screen.PrimaryScreen;
         }
 
@@ -2470,9 +3162,9 @@ namespace SysPulse
             return string.Format("{0} ({1})", friendly, size);
         }
 
-        private void SwitchTargetScreen(string screenKey)
+        private void SwitchTargetScreen(WinForms.Screen target)
         {
-            _settings.TargetScreen = string.IsNullOrEmpty(screenKey) ? "Primary" : screenKey;
+            SaveTargetScreenMetadata(target);
             _settings.FloatX = double.NaN;
             _settings.FloatY = double.NaN;
             _settings.Save();
@@ -2481,6 +3173,18 @@ namespace SysPulse
                 RepositionOnTaskbar();
             else
                 RestoreFloatingPosition();
+        }
+
+        public void ShowAlreadyRunningNotice()
+        {
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_trayIcon == null) return;
+                string msg = _hotKeyRegistered
+                    ? "Right-click the tray icon or widget (or press Ctrl+Shift+L if locked)."
+                    : "Right-click the SysPulse tray icon or widget to adjust settings.";
+                _trayIcon.ShowBalloonTip(3000, "SysPulse is already running", msg, WinForms.ToolTipIcon.Info);
+            }));
         }
 
         private bool IsFullscreenOnTargetScreen(WinForms.Screen targetScreen)
@@ -2603,10 +3307,11 @@ namespace SysPulse
             if (winW <= 1 || winH <= 1) return;
 
             // If Windows has taskbars turned off on this secondary monitor, fall back to its bottom-right work area.
+            int activeOffset = _settings.GetTaskbarOffset(GetScreenOffsetKey(targetScreen));
             if (taskbar == IntPtr.Zero)
             {
                 var wa = targetScreen.WorkingArea;
-                int offsetPxFb = (int)Math.Round(_settings.TaskbarOffsetX * fallbackDpiX);
+                int offsetPxFb = (int)Math.Round(activeOffset * fallbackDpiX);
                 int fbX = wa.Right - offsetPxFb - winW;
                 int fbY = wa.Bottom - winH - 6;
                 fbX = Math.Max(wa.Left + 4, Math.Min(wa.Right - winW - 2, fbX));
@@ -2658,7 +3363,7 @@ namespace SysPulse
             }
 
             int tbHeight = tbRect.Bottom - tbRect.Top;
-            int offsetPx = (int)Math.Round(_settings.TaskbarOffsetX * dpiX);
+            int offsetPx = (int)Math.Round(activeOffset * dpiX);
             int targetX = anchorX - offsetPx - winW;
             int targetY = tbRect.Top + (tbHeight - winH) / 2;
 
@@ -2727,7 +3432,7 @@ namespace SysPulse
                         _settings.FloatY = r.Top;
                         var curScr = WinForms.Screen.FromHandle(_hwnd);
                         if (curScr != null)
-                            _settings.TargetScreen = curScr.Primary ? "Primary" : curScr.DeviceName;
+                            SaveTargetScreenMetadata(curScr);
                         _settings.Save();
                     }
                 }
@@ -2737,7 +3442,7 @@ namespace SysPulse
             {
                 _isDraggingTaskbar = true;
                 _dragStartScreenX = WinForms.Cursor.Position.X;
-                _dragStartOffsetX = _settings.TaskbarOffsetX;
+                _dragStartOffsetX = _settings.GetTaskbarOffset(GetScreenOffsetKey(ResolveTargetScreen()));
                 CaptureMouse();
             }
         }
@@ -2745,10 +3450,12 @@ namespace SysPulse
         private void OnMouseMoveDrag(object sender, MouseEventArgs e)
         {
             if (!_isDraggingTaskbar) return;
-            double dpiX = GetDpiScaleX();
+            var targetScreen = ResolveTargetScreen();
+            IntPtr taskbar = FindTaskbarForScreen(targetScreen);
+            double dpiX = GetWindowDpiScale(taskbar, GetDpiScaleX());
             int curX = WinForms.Cursor.Position.X;
             double deltaLogical = (_dragStartScreenX - curX) / dpiX;
-            _settings.TaskbarOffsetX = Math.Max(0, Math.Min(4000, _dragStartOffsetX + (int)Math.Round(deltaLogical)));
+            _settings.SetTaskbarOffset(GetScreenOffsetKey(targetScreen), _dragStartOffsetX + (int)Math.Round(deltaLogical));
             RepositionOnTaskbar();
         }
 
@@ -2826,7 +3533,7 @@ namespace SysPulse
             var mReset = new WinForms.ToolStripMenuItem("Reset Position");
             mReset.Click += (s, e) =>
             {
-                _settings.TaskbarOffsetX = 10;
+                _settings.SetTaskbarOffset(GetScreenOffsetKey(ResolveTargetScreen()), 10);
                 _settings.FloatX = double.NaN;
                 _settings.FloatY = double.NaN;
                 _settings.Save();
@@ -2848,10 +3555,10 @@ namespace SysPulse
             });
             foreach (var scr in screens)
             {
-                string key = scr.Primary ? "Primary" : scr.DeviceName;
+                var scrCopy = scr;
                 bool isSelected = string.Equals(scr.DeviceName, activeScreen.DeviceName, StringComparison.OrdinalIgnoreCase);
                 var item = new WinForms.ToolStripMenuItem(FormatScreenLabel(scr)) { Checked = isSelected };
-                item.Click += (s, e) => SwitchTargetScreen(key);
+                item.Click += (s, e) => SwitchTargetScreen(scrCopy);
                 screenMenu.DropDownItems.Add(item);
             }
             menu.Items.Add(screenMenu);
@@ -2879,6 +3586,29 @@ namespace SysPulse
                 themeMenu.DropDownItems.Add(item);
             }
             menu.Items.Add(themeMenu);
+
+            // Appearance submenu (Opacity + Text Size)
+            var appearanceMenu = new WinForms.ToolStripMenuItem("Appearance");
+            var opacityMenu = new WinForms.ToolStripMenuItem("Opacity");
+            foreach (OpacityPreset op in new[] { OpacityPreset.Subtle, OpacityPreset.Balanced, OpacityPreset.Solid })
+            {
+                var opCopy = op;
+                string lbl = op == OpacityPreset.Subtle ? "Subtle (Glass)" : (op == OpacityPreset.Balanced ? "Balanced (Default)" : "Solid");
+                var item = new WinForms.ToolStripMenuItem(lbl) { Checked = _settings.Opacity == op };
+                item.Click += (s, e) => { _settings.Opacity = opCopy; _settings.Save(); RebuildVisuals(); };
+                opacityMenu.DropDownItems.Add(item);
+            }
+            var scaleMenu = new WinForms.ToolStripMenuItem("Text Size");
+            foreach (ScalePreset sc in new[] { ScalePreset.Compact, ScalePreset.Default, ScalePreset.Large })
+            {
+                var scCopy = sc;
+                var item = new WinForms.ToolStripMenuItem(sc.ToString()) { Checked = _settings.Scale == sc };
+                item.Click += (s, e) => { _settings.Scale = scCopy; _settings.Save(); RebuildVisuals(); };
+                scaleMenu.DropDownItems.Add(item);
+            }
+            appearanceMenu.DropDownItems.Add(opacityMenu);
+            appearanceMenu.DropDownItems.Add(scaleMenu);
+            menu.Items.Add(appearanceMenu);
 
             // Show Metrics submenu (keep open while toggling multiple items)
             var metricsMenu = new WinForms.ToolStripMenuItem("Show Metrics");
@@ -2922,6 +3652,9 @@ namespace SysPulse
             metricsMenu.DropDownItems.Add(makeMetricItem("RAM Usage", () => _settings.ShowRamUsage, v => _settings.ShowRamUsage = v, false));
             metricsMenu.DropDownItems.Add(makeMetricItem("Game FPS", () => _settings.ShowFps, v => _settings.ShowFps = v, false));
             metricsMenu.DropDownItems.Add(new WinForms.ToolStripSeparator());
+            metricsMenu.DropDownItems.Add(makeMetricItem("Disk Read Speed", () => _settings.ShowDiskRead, v => _settings.ShowDiskRead = v, false));
+            metricsMenu.DropDownItems.Add(makeMetricItem("Disk Write Speed", () => _settings.ShowDiskWrite, v => _settings.ShowDiskWrite = v, false));
+            metricsMenu.DropDownItems.Add(new WinForms.ToolStripSeparator());
             metricsMenu.DropDownItems.Add(makeMetricItem("Download Speed", () => _settings.ShowNetDown, v => _settings.ShowNetDown = v, false));
             metricsMenu.DropDownItems.Add(makeMetricItem("Upload Speed", () => _settings.ShowNetUp, v => _settings.ShowNetUp = v, false));
             metricsMenu.DropDownItems.Add(new WinForms.ToolStripSeparator());
@@ -2934,6 +3667,8 @@ namespace SysPulse
                 _settings.ShowGpuTemp = true;
                 _settings.ShowRamUsage = true;
                 _settings.ShowFps = true;
+                _settings.ShowDiskRead = true;
+                _settings.ShowDiskWrite = true;
                 _settings.ShowNetDown = true;
                 _settings.ShowNetUp = true;
                 _settings.Save();
@@ -2951,6 +3686,29 @@ namespace SysPulse
             };
             syncMetricItems();
             menu.Items.Add(metricsMenu);
+
+            // Metric Order submenu
+            var orderMenu = new WinForms.ToolStripMenuItem("Metric Order");
+            var currentOrderKey = string.Join(",", _settings.GetNormalizedMetricOrder());
+            var orderPresets = new[]
+            {
+                Tuple.Create("Default (CPU · GPU · RAM · FPS · Disk · Net)", "CPU,GPU,RAM,FPS,DISK,NET"),
+                Tuple.Create("Gaming (FPS · GPU · CPU · RAM · Disk · Net)", "FPS,GPU,CPU,RAM,DISK,NET"),
+                Tuple.Create("GPU First (GPU · CPU · RAM · FPS · Disk · Net)", "GPU,CPU,RAM,FPS,DISK,NET"),
+                Tuple.Create("Network First (Net · Disk · CPU · GPU · RAM · FPS)", "NET,DISK,CPU,GPU,RAM,FPS"),
+                Tuple.Create("Disk First (Disk · Net · CPU · GPU · RAM · FPS)", "DISK,NET,CPU,GPU,RAM,FPS")
+            };
+            foreach (var preset in orderPresets)
+            {
+                string orderVal = preset.Item2;
+                var item = new WinForms.ToolStripMenuItem(preset.Item1)
+                {
+                    Checked = string.Equals(currentOrderKey, orderVal, StringComparison.OrdinalIgnoreCase)
+                };
+                item.Click += (s, e) => { _settings.MetricOrder = orderVal; _settings.Save(); RebuildVisuals(); };
+                orderMenu.DropDownItems.Add(item);
+            }
+            menu.Items.Add(orderMenu);
 
             // Network unit submenu
             var netMenu = new WinForms.ToolStripMenuItem("Network Units");
@@ -3013,8 +3771,9 @@ namespace SysPulse
             fsItem.Click += (s, e) => { _settings.HideInFullscreen = !_settings.HideInFullscreen; _settings.Save(); MaintainPositionAndVisibility(); };
             menu.Items.Add(fsItem);
 
-            var ctItem = new WinForms.ToolStripMenuItem("Click-Through (Lock)") { Checked = _settings.ClickThrough };
-            ctItem.Click += (s, e) => { _settings.ClickThrough = !_settings.ClickThrough; _settings.Save(); ApplyClickThrough(); };
+            var ctLabel = _hotKeyRegistered ? "Click-Through (Lock)   Ctrl+Shift+L" : "Click-Through (Lock)";
+            var ctItem = new WinForms.ToolStripMenuItem(ctLabel) { Checked = _settings.ClickThrough };
+            ctItem.Click += (s, e) => ToggleClickThrough(true);
             menu.Items.Add(ctItem);
 
             var startupItem = new WinForms.ToolStripMenuItem("Start with Windows") { Checked = IsStartupEnabled() };
@@ -3027,10 +3786,44 @@ namespace SysPulse
             tmItem.Click += (s, e) => OpenTaskManager();
             menu.Items.Add(tmItem);
 
+            var cfgFolderItem = new WinForms.ToolStripMenuItem("Open Settings Folder");
+            cfgFolderItem.Click += (s, e) =>
+            {
+                try
+                {
+                    if (!Directory.Exists(AppSettings.SettingsDir))
+                        Directory.CreateDirectory(AppSettings.SettingsDir);
+                    Process.Start("explorer.exe", AppSettings.SettingsDir);
+                }
+                catch { }
+            };
+            menu.Items.Add(cfgFolderItem);
+
+            var resetAllItem = new WinForms.ToolStripMenuItem("Reset All Settings...");
+            resetAllItem.Click += (s, e) =>
+            {
+                var res = WinForms.MessageBox.Show(
+                    "Reset all SysPulse settings back to defaults?",
+                    "SysPulse",
+                    WinForms.MessageBoxButtons.YesNo,
+                    WinForms.MessageBoxIcon.Question);
+                if (res != WinForms.DialogResult.Yes) return;
+                _settings.ResetToDefaults();
+                _settings.Save();
+                _metricsTimer.Interval = TimeSpan.FromMilliseconds(_settings.RefreshMs);
+                _monitor.SetFpsEnabled(_settings.ShowFps);
+                UpdateMetrics();
+                RebuildVisuals();
+            };
+            menu.Items.Add(resetAllItem);
+
             var exitItem = new WinForms.ToolStripMenuItem("Exit");
             exitItem.Click += (s, e) => WpfApplication.Current.Shutdown();
             menu.Items.Add(exitItem);
 
+            // Ensure clicking outside dismisses the tray context menu cleanly.
+            if (_hwnd != IntPtr.Zero)
+                NativeMethods.SetForegroundWindow(_hwnd);
             var pos = WinForms.Cursor.Position;
             menu.Show(pos);
         }
@@ -3088,6 +3881,16 @@ namespace SysPulse
             _metricsTimer.Stop();
             _dockTimer.Stop();
             SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+            if (_hotKeyRegistered && _hwnd != IntPtr.Zero)
+            {
+                try { NativeMethods.UnregisterHotKey(_hwnd, HOTKEY_TOGGLE_LOCK); } catch { }
+                _hotKeyRegistered = false;
+            }
+            if (_hwndSource != null)
+            {
+                try { _hwndSource.RemoveHook(WndProc); } catch { }
+                _hwndSource = null;
+            }
             if (_trayIcon != null)
             {
                 _trayIcon.Visible = false;
@@ -3102,17 +3905,54 @@ namespace SysPulse
 
     public static class Program
     {
+        private const string SingleInstanceMutexName = "Local\\SysPulse_SingleInstance_Mutex";
+        private const string ShowNoticeEventName = "Local\\SysPulse_ShowNotice_Event";
+
         public static void Run(string startupCommand)
         {
             OverlayWindow.StartupCommandOverride = startupCommand;
             try { NativeMethods.SetProcessDpiAwarenessContext(NativeMethods.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
             catch { }
 
-            bool createdNew;
-            using (var mutex = new Mutex(true, "Local\\SysPulse_SingleInstance_Mutex", out createdNew))
+            AppDomain.CurrentDomain.UnhandledException += (s, e) =>
             {
-                if (!createdNew) return;
+                var ex = e.ExceptionObject as Exception;
+                AppLogger.Log("UnhandledException", ex);
+            };
 
+            bool createdNew;
+            using (var mutex = new Mutex(true, SingleInstanceMutexName, out createdNew))
+            {
+                if (!createdNew)
+                {
+                    bool signaled = false;
+                    try
+                    {
+                        using (var existing = EventWaitHandle.OpenExisting(ShowNoticeEventName))
+                        {
+                            existing.Set();
+                            signaled = true;
+                        }
+                    }
+                    catch { }
+
+                    if (!signaled)
+                    {
+                        try
+                        {
+                            WinForms.MessageBox.Show(
+                                "SysPulse is already running.\n\nRight-click the SysPulse tray icon (under '^') or press Ctrl+Shift+L if locked.",
+                                "SysPulse",
+                                WinForms.MessageBoxButtons.OK,
+                                WinForms.MessageBoxIcon.Information);
+                        }
+                        catch { }
+                    }
+                    return;
+                }
+
+                EventWaitHandle noticeEvent = null;
+                RegisteredWaitHandle waitReg = null;
                 string pidPath = System.IO.Path.Combine(AppSettings.SettingsDir, "syspulse.pid");
                 try
                 {
@@ -3126,13 +3966,57 @@ namespace SysPulse
                 {
                     var app = WpfApplication.Current ?? new WpfApplication();
                     app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+                    app.DispatcherUnhandledException += (s, e) =>
+                    {
+                        AppLogger.Log("DispatcherUnhandledException", e.Exception);
+                        try
+                        {
+                            WinForms.MessageBox.Show(
+                                "SysPulse hit an unexpected error:\n\n" + e.Exception.Message +
+                                "\n\nDetails logged to:\n" + AppLogger.LogPath,
+                                "SysPulse Error",
+                                WinForms.MessageBoxButtons.OK,
+                                WinForms.MessageBoxIcon.Error);
+                        }
+                        catch { }
+                        e.Handled = true;
+                    };
+
                     var settings = AppSettings.Load();
                     var win = new OverlayWindow(settings);
+
+                    try
+                    {
+                        bool evCreated;
+                        noticeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowNoticeEventName, out evCreated);
+                        waitReg = ThreadPool.RegisterWaitForSingleObject(
+                            noticeEvent,
+                            (state, timedOut) => { if (!timedOut) win.ShowAlreadyRunningNotice(); },
+                            null, -1, false);
+                    }
+                    catch { }
+
                     win.Show();
                     app.Run();
                 }
+                catch (Exception ex)
+                {
+                    AppLogger.Log("Fatal", ex);
+                    try
+                    {
+                        WinForms.MessageBox.Show(
+                            "SysPulse failed to start:\n\n" + ex.Message +
+                            "\n\nDetails logged to:\n" + AppLogger.LogPath,
+                            "SysPulse Error",
+                            WinForms.MessageBoxButtons.OK,
+                            WinForms.MessageBoxIcon.Error);
+                    }
+                    catch { }
+                }
                 finally
                 {
+                    if (waitReg != null) { try { waitReg.Unregister(null); } catch { } }
+                    if (noticeEvent != null) { try { noticeEvent.Dispose(); } catch { } }
                     try { if (File.Exists(pidPath)) File.Delete(pidPath); } catch { }
                 }
             }
